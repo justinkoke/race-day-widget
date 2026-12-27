@@ -342,6 +342,33 @@ test("a refresh after the first only re-reads what can have changed", async () =
   assert.ok(events.length < site.meet("Alpha").events.length, "re-read every event: " + events.length);
 });
 
+test("the race on now follows the program, even after our riders have finished", async () => {
+  const { site, phone } = setup();
+  await follow(phone, ["ava", "Ava Stone"]);
+  const nowLine = async () => {
+    const all = await redraw(phone);
+    const i = all.medium.texts.indexOf("NOW");
+    assert.equal(i >= 0, all.small.texts.some((t) => t.startsWith("Now Ev ")), "small and medium disagree");
+    return i < 0 ? null : all.medium.texts[i + 1];
+  };
+  assert.equal(await nowLine(), null, "nothing is on before the first result");
+  site.finish("Alpha", "event_w11ra");
+  assert.equal(await nowLine(), "Ev 2 M13 A Grade Heart Starter");
+  site.finish("Alpha", "event_m13ara");
+  site.finish("Alpha", "event_w11ra_2");
+  assert.equal(await nowLine(), "Ev 4 M13 A Reverse Win and Out");
+  // a race run out of order: we are now past it
+  site.finish("Alpha", "event_w11de");
+  assert.equal(await nowLine(), "Ev 7 M13 Points Race Final");
+  for (const id of ["event_m13ara_2", "event_wara", "event_m13pt", "event_w11wr"]) site.finish("Alpha", id);
+  assert.equal(await nowLine(), "Ev 9 Open Wheelrace Final"); // Ava has no races left
+  site.draw("Alpha", "event_mwrf", ["zoe", "ben"]);
+  site.finish("Alpha", "event_mwrf");
+  assert.equal(await nowLine(), "Ev 10 Women A Grade Scratch");
+  site.finish("Alpha", "event_wasc");
+  assert.equal(await nowLine(), null, "program finished");
+});
+
 // Random walks over every kind of change, redrawing after each step.
 test("random sequences of changes", async () => {
   let seed = 20261227;

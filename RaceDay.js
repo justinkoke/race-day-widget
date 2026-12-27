@@ -338,6 +338,15 @@ function validModel(model, count) {
   );
 }
 
+// The race on now: the first events without a result after the latest one that has one.
+// Empty before racing starts and once the program is finished.
+function currentEvents(index, events, count) {
+  let lastDone = -1;
+  for (const e of index.events) if (events[e.id] && events[e.id].d) lastDone = e.pos;
+  if (lastDone < 0) return [];
+  return index.events.filter((e) => e.pos > lastDone && !(events[e.id] && events[e.id].d)).slice(0, count);
+}
+
 // One pass over the meet for every followed rider.
 // cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null per rider] } }
 async function syncRiders(base, riders, io, now) {
@@ -360,12 +369,14 @@ async function syncRiders(base, riders, io, now) {
       });
     }
     const nextPos = Math.max(-1, ...pending);
+    const upNow = currentEvents(index, cache.events, 3).map((e) => e.id);
     const todo = index.events.filter((e) => {
       if (fetched[e.id]) return false;
       const ce = cache.events[e.id];
       if (!ce || (full && pass === 0)) return true;
       if (ce.r.some(Boolean)) return true; // the riders' own races: always fresh
       if (ce.d) return false; // finished, none of ours in it
+      if (upNow.includes(e.id)) return true; // where the meet is up to
       return ce.b || e.pos < nextPos; // undrawn finals, and the queue ahead
     });
     if (!todo.length) break;
@@ -395,7 +406,11 @@ async function syncRiders(base, riders, io, now) {
     }
     return buildModel(index, view, q, now);
   });
-  const meet = { short: index.short, title: index.title, status: index.status, base: index.base };
+  const cur = currentEvents(index, cache.events, 1)[0];
+  const meet = {
+    short: index.short, title: index.title, status: index.status, base: index.base,
+    current: cur ? { no: cur.no, name: cur.name } : null,
+  };
   return { meet, updated: now, riders: models };
 }
 
@@ -526,9 +541,34 @@ function runUrl(extra) {
   return "scriptable:///run/" + encodeURIComponent(name) + (extra || "");
 }
 
+// With a race on, the footer leads with it and drops the "Provisional" word to make room.
 function footerText(model) {
+  const cur = model.meet.current;
   const status = model.meet.status ? model.meet.status[0].toUpperCase() + model.meet.status.slice(1) : "";
-  return [model.meet.short, hhmm(model.updated), model.stale ? "Offline" : status].filter(Boolean).join("  ·  ");
+  const last = model.stale ? "Offline" : cur ? "" : status;
+  return [model.meet.short, hhmm(model.updated), last].filter(Boolean).join("  ·  ");
+}
+
+// Any race in the program, so the category has to stay: "Men Under 13 Points Race Final"
+// -> "M13 Points Race Final", "M13 A Grade Heart Starter" -> "M13 A Heart Starter".
+function compact(name, max) {
+  let n = name.replace(/^(M|W)(?:en|omen) Under (\d+)/i, (_, g, age) => g.toUpperCase() + age);
+  if (n.length > max) n = n.replace(/ Grade\b/i, "");
+  return tail(n, max);
+}
+
+const currentText = (model, max) => "Ev " + model.meet.current.no + " " + compact(model.meet.current.name, max);
+
+function metaLine(stack, top, c, more) {
+  const line = stack.addStack();
+  line.centerAlignContent();
+  line.spacing = 5;
+  if (top.meet.current) {
+    label(line, "NOW", Font.heavySystemFont(9), c.accent);
+    label(line, currentText(top, 26), Font.semiboldSystemFont(11), c.text, 0.7);
+  }
+  const rest = (top.meet.current ? "·  " : "") + footerText(top) + (more ? "  ·  +" + more + " more" : "");
+  label(line, rest, Font.systemFont(10), c.dim, 0.7);
 }
 
 function messageWidget(title, body) {
@@ -662,7 +702,7 @@ function footer(w, top, c, more, withNext) {
   const lines = foot.addStack();
   lines.layoutVertically();
   if (withNext && nextLine(lines, withNext, c)) lines.addSpacer(2);
-  label(lines, footerText(top) + (more ? "  ·  +" + more + " more" : ""), Font.systemFont(10), c.dim, 0.7);
+  metaLine(lines, top, c, more);
   foot.addSpacer();
   const btn = foot.addStack();
   btn.size = new Size(24, 24);
@@ -759,6 +799,7 @@ function smallWidget(top) {
     }
     w.addSpacer();
   }
+  if (top.meet.current) label(w, "Now " + currentText(top, 18), Font.semiboldSystemFont(10), c.accent, 0.6);
   label(w, footerText(top), Font.systemFont(9), c.dim, 0.6);
   return w;
 }
