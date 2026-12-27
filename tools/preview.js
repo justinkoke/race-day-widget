@@ -17,36 +17,7 @@ const now = nowArg ? Date.parse(nowArg) : Date.now();
 const [riderArg = "", meet = "auto"] = argv;
 const riders = riderArg.split(/\s*,\s*/).filter(Boolean);
 
-// --- minimal stand-ins for the Scriptable drawing API ---
-class Color {
-  constructor(hex) { this.hex = hex; }
-  static white() { return new Color("#fff"); }
-}
-class Size { constructor(w, h) { this.width = w; this.height = h; } }
-const font = (weight) => (size) => ({ size, weight });
-const Font = {
-  systemFont: font(400), mediumSystemFont: font(500), semiboldSystemFont: font(600),
-  boldSystemFont: font(700), heavySystemFont: font(800),
-};
-const SFSymbol = { named: () => ({ applyFont() {}, image: "↻" }) };
-class Stack {
-  constructor() { this.kids = []; this.dir = "row"; this.align = "flex-start"; this.pad = null; }
-  addStack() { const s = new Stack(); this.kids.push(s); return s; }
-  addText(text) { const t = { text }; this.kids.push(t); return t; }
-  addImage(image) { const t = { text: image, image: true }; this.kids.push(t); return t; }
-  addSpacer(n) { this.kids.push({ spacer: n == null ? null : n }); }
-  layoutVertically() { this.dir = "column"; }
-  layoutHorizontally() { this.dir = "row"; }
-  centerAlignContent() { this.align = "center"; }
-  topAlignContent() { this.align = "flex-start"; }
-  bottomAlignContent() { this.align = "flex-end"; }
-  setPadding(t, l, b, r) { this.pad = [t, r, b, l]; }
-}
-class ListWidget extends Stack {
-  constructor() { super(); this.dir = "column"; this.pad = [16, 16, 16, 16]; }
-}
-Object.assign(globalThis, { Color, Size, Font, SFSymbol, ListWidget, Script: undefined });
-const ScriptStub = { name: () => "RaceDay" };
+const { runScript } = require("./scriptable-stubs");
 
 // like SwiftUI: a stack fills the width when it (or a child stack) holds a flexible spacer
 function greedy(n) {
@@ -99,13 +70,7 @@ const io = {
 };
 
 (async () => {
-  const src = fs.readFileSync(path.join(__dirname, "..", "RaceDay.js"), "utf8");
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const mod = { exports: {} };
-  await new AsyncFunction("module", src)(mod);
-  const { core, buildWidget } = mod.exports;
-  globalThis.Script = ScriptStub; // needed only for the refresh link
-
+  const { core, buildWidget } = await runScript();
   const model = await core.loadModel({ meet, riders }, io, now);
   const first = requests;
   requests = 0;

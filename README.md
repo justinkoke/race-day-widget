@@ -56,6 +56,11 @@ Tapping anywhere else opens the setup menu.
 
 ## Development
 
+`npm test` (Node 22+, no dependencies) runs the script from the top, as Scriptable does, on a
+pretend phone against a made-up results site. The tests cover every way the followed riders can
+change — adding, removing, changing race, widget parameters, results arriving, riders withdrawn,
+no signal, files left by older releases — and redraw every widget size after each change.
+
 `tools/preview.js` runs the script under Node with stand-ins for Scriptable's drawing API and
 writes an approximate HTML preview:
 
