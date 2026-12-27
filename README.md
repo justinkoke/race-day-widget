@@ -1,5 +1,8 @@
 # Race Day widget
 
+> This is a fork of [justinkoke/race-day-widget](https://github.com/justinkoke/race-day-widget).
+> It adds [**Race Now**](RaceNow.md), a simpler widget for one rider. Race Day itself is unchanged.
+
 An iPhone home-screen widget that follows one or more riders at a track carnival published on
 [6-v.org](https://6-v.org): latest result, the rider's program for the day, and when
 their next race is on. It runs in the free [Scriptable](https://scriptable.app) app.
