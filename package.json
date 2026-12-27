@@ -1,0 +1,8 @@
+{
+  "name": "race-day-widget",
+  "private": true,
+  "description": "Scriptable widget that follows riders at 6-v.org track carnivals",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

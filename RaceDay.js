@@ -2,13 +2,13 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: yellow; icon-glyph: bicycle;
 
-// Race Day — follow one rider at a meet published on https://6-v.org
+// Race Day — follow one or more riders at a meet published on https://6-v.org
 //
 // Setup: run this script inside Scriptable to choose the race and rider.
 // Optional per-widget override (long-press widget > Edit Widget > Parameter):
-//   Rider Name                e.g.  Ava Stone
-//   race | Rider Name         e.g.  Shepparton | Ava Stone
-//                                   auto | Ava Stone
+//   Rider, Rider, ...         e.g.  Ava Stone, Ben Okoro
+//   race | Rider, Rider, ...  e.g.  Shepparton | Ava Stone
+//                                   auto | Ava Stone, Ben Okoro
 //                                   https://6-v.org/archive/2027/track/vxmas/scc/ | Ava Stone
 
 const SITE = "https://6-v.org";
@@ -314,32 +314,69 @@ async function resolveMeet(meet, io, now) {
   return pick.base;
 }
 
-async function syncRider(base, riderQuery, io, now) {
-  const key = "ev-" + hash(base + "|" + norm(riderQuery));
-  const cache = (await io.load(key)) || { fullAt: 0, events: {} };
+// Stored files can be from an older release (one rider, different shape) or damaged.
+// Anything that is not exactly what this version writes is thrown away and rebuilt.
+const isObj = (o) => !!o && typeof o === "object" && !Array.isArray(o);
+
+function validCache(cache, count) {
+  return (
+    isObj(cache) &&
+    isObj(cache.events) &&
+    typeof cache.fullAt === "number" &&
+    Object.values(cache.events).every((ce) => isObj(ce) && Array.isArray(ce.r) && ce.r.length === count)
+  );
+}
+
+function validModel(model, count) {
+  return (
+    isObj(model) &&
+    isObj(model.meet) &&
+    typeof model.meet.short === "string" &&
+    Array.isArray(model.riders) &&
+    model.riders.length === count &&
+    model.riders.every((m) => isObj(m) && Array.isArray(m.events) && typeof m.query === "string")
+  );
+}
+
+// The race on now: the first events without a result after the latest one that has one.
+// Empty before racing starts and once the program is finished.
+function currentEvents(index, events, count) {
+  let lastDone = -1;
+  for (const e of index.events) if (events[e.id] && events[e.id].d) lastDone = e.pos;
+  if (lastDone < 0) return [];
+  return index.events.filter((e) => e.pos > lastDone && !(events[e.id] && events[e.id].d)).slice(0, count);
+}
+
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
+  let cache = await io.load(key);
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
   const index = parseIndex(await io.json(base + "index.json"), base);
   const full = now - cache.fullAt > FULL_SCAN_MS || !Object.keys(cache.events).length;
   const fetched = {};
   let failed = 0;
 
   for (let pass = 0; pass < 2; pass++) {
-    let known = false;
-    let nextPos = -1;
+    // furthest "next race" among the riders: we watch the queue up to there
+    const pending = riders.map(() => -1);
     for (const e of index.events) {
       const ce = cache.events[e.id];
-      if (!ce || !ce.r) continue;
-      known = true;
-      if (!ce.d) {
-        nextPos = e.pos;
-        break;
-      }
+      if (!ce) continue;
+      ce.r.forEach((row, k) => {
+        if (row && !ce.d && pending[k] < 0) pending[k] = e.pos;
+      });
     }
+    const nextPos = Math.max(-1, ...pending);
+    const upNow = currentEvents(index, cache.events, 3).map((e) => e.id);
     const todo = index.events.filter((e) => {
       if (fetched[e.id]) return false;
       const ce = cache.events[e.id];
-      if (!ce || (full && pass === 0) || !known) return true;
-      if (ce.r) return true; // the rider's own races: always fresh
-      if (ce.d) return false; // finished, rider not in it
+      if (!ce || (full && pass === 0)) return true;
+      if (ce.r.some(Boolean)) return true; // the riders' own races: always fresh
+      if (ce.d) return false; // finished, none of ours in it
+      if (upNow.includes(e.id)) return true; // where the meet is up to
       return ce.b || e.pos < nextPos; // undrawn finals, and the queue ahead
     });
     if (!todo.length) break;
@@ -347,8 +384,8 @@ async function syncRider(base, riderQuery, io, now) {
       fetched[e.id] = true;
       try {
         const pe = parseEvent(await io.json(base + e.id + ".json"));
-        const row = pe.rows.find((r) => matchRider(r.name, riderQuery)) || null;
-        cache.events[e.id] = { d: pe.done, b: pe.blank, s: pe.serial, r: row };
+        const rows = riders.map((q) => pe.rows.find((r) => matchRider(r.name, q)) || null);
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: pe.serial, r: rows };
       } catch (err) {
         failed++;
       }
@@ -360,20 +397,34 @@ async function syncRider(base, riderQuery, io, now) {
   for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
   if (full && !failed) cache.fullAt = now;
   await io.save(key, cache);
-  return buildModel(index, cache.events, riderQuery, now);
+
+  const models = riders.map((q, k) => {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  const cur = currentEvents(index, cache.events, 1)[0];
+  const meet = {
+    short: index.short, title: index.title, status: index.status, base: index.base,
+    current: cur ? { no: cur.no, name: cur.name } : null,
+  };
+  return { meet, updated: now, riders: models };
 }
 
 // Everything the widget needs. Falls back to the last good copy when offline.
 async function loadModel(cfg, io, now) {
-  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
   try {
     const base = await resolveMeet(cfg.meet, io, now);
-    const model = await syncRider(base, cfg.rider, io, now);
+    const model = await syncRiders(base, cfg.riders, io, now);
     await io.save(key, model);
     return model;
   } catch (e) {
     const old = await io.load(key);
-    if (old) return Object.assign(old, { stale: true });
+    if (validModel(old, cfg.riders.length)) return Object.assign(old, { stale: true });
     throw e;
   }
 }
@@ -396,15 +447,31 @@ async function listRiders(base, io) {
   return Object.values(riders).sort((a, b) => a.name.localeCompare(b.name));
 }
 
+const splitRiders = (str) => clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+function savedRiders(saved) {
+  if (!isObj(saved)) return [];
+  const list = Array.isArray(saved.riders) ? saved.riders : [saved.riders, saved.rider]; // "rider": first release
+  return list.filter((r) => typeof r === "string").map(clean).filter(Boolean);
+}
+
+// The saved choices, whatever state the file is in
+function readConfig(raw) {
+  const saved = isObj(raw) ? raw : {};
+  const meet = typeof saved.meet === "string" && clean(saved.meet) ? clean(saved.meet) : "auto";
+  const meetTitle = typeof saved.meetTitle === "string" && meet !== "auto" ? saved.meetTitle : meet === "auto" ? "Auto" : meet;
+  return { meet, meetTitle, riders: savedRiders(saved) };
+}
+
 function parseParam(param, saved) {
-  const cfg = { meet: (saved && saved.meet) || "auto", rider: (saved && saved.rider) || "" };
+  const cfg = { meet: readConfig(saved).meet, riders: savedRiders(saved) };
   const p = clean(param);
   if (!p) return cfg;
   const i = p.lastIndexOf("|");
-  if (i < 0) cfg.rider = p;
+  if (i < 0) cfg.riders = splitRiders(p);
   else {
     cfg.meet = clean(p.slice(0, i)) || "auto";
-    cfg.rider = clean(p.slice(i + 1));
+    cfg.riders = splitRiders(p.slice(i + 1));
   }
   return cfg;
 }
@@ -414,21 +481,33 @@ const hhmm = (ms) => {
   return d.getHours() + ":" + String(d.getMinutes()).padStart(2, "0");
 };
 
-function nextText(model, brief) {
+// Keep the end of a long event name: the race type is the last few words
+// ("Elsie Brown Memorial Derby Final" -> "Derby Final").
+function tail(str, max) {
+  if (str.length <= max) return str;
+  const words = str.split(" ");
+  let out = words.pop();
+  while (words.length && (words[words.length - 1] + " " + out).length <= max) out = words.pop() + " " + out;
+  return out;
+}
+
+// mode: undefined = full line, "when" = timing only, "short" = compact line
+function nextText(model, mode) {
   const n = model.next;
   if (!n) return model.events.length ? "All races complete" : "";
   let when;
   if (n.ahead === 0) when = "up next";
+  else if (mode) when = n.ahead + " to go";
   else when = n.ahead + (n.ahead === 1 ? " race" : " races") + " to go";
   if (n.eta && n.ahead > 0) when += " · ~" + hhmm(n.eta);
-  if (brief) return when;
+  if (mode === "when") return when;
   const mark = /^(scr|\d+m)$/i.test(n.info) ? " (" + n.info + ")" : "";
-  return "Ev " + n.no + " " + n.short + mark + " · " + when;
+  return "Ev " + n.no + " " + tail(n.short, mode ? 18 : 22) + mark + " · " + when;
 }
 
 const core = {
   parseMeetLinks, parseIndex, parseEvent, buildModel, getMeets, resolveMeet, pickAuto,
-  syncRider, loadModel, listRiders, parseParam, nextText, hhmm, matchRider, niceName,
+  syncRiders, loadModel, listRiders, parseParam, nextText, hhmm, matchRider, niceName,
 };
 
 // ---------------------------------------------------------------------------
@@ -458,12 +537,38 @@ function label(stack, str, font, color, scale) {
 let widgetParam = ""; // so the refresh button refreshes this widget's rider
 
 function runUrl(extra) {
-  return "scriptable:///run/" + encodeURIComponent(Script.name()) + (extra || "");
+  const name = typeof Script !== "undefined" ? Script.name() : "RaceDay";
+  return "scriptable:///run/" + encodeURIComponent(name) + (extra || "");
 }
 
+// With a race on, the footer leads with it and drops the "Provisional" word to make room.
 function footerText(model) {
+  const cur = model.meet.current;
   const status = model.meet.status ? model.meet.status[0].toUpperCase() + model.meet.status.slice(1) : "";
-  return [model.meet.short, hhmm(model.updated), model.stale ? "Offline" : status].filter(Boolean).join("  ·  ");
+  const last = model.stale ? "Offline" : cur ? "" : status;
+  return [model.meet.short, hhmm(model.updated), last].filter(Boolean).join("  ·  ");
+}
+
+// Any race in the program, so the category has to stay: "Men Under 13 Points Race Final"
+// -> "M13 Points Race Final", "M13 A Grade Heart Starter" -> "M13 A Heart Starter".
+function compact(name, max) {
+  let n = name.replace(/^(M|W)(?:en|omen) Under (\d+)/i, (_, g, age) => g.toUpperCase() + age);
+  if (n.length > max) n = n.replace(/ Grade\b/i, "");
+  return tail(n, max);
+}
+
+const currentText = (model, max) => "Ev " + model.meet.current.no + " " + compact(model.meet.current.name, max);
+
+function metaLine(stack, top, c, more) {
+  const line = stack.addStack();
+  line.centerAlignContent();
+  line.spacing = 5;
+  if (top.meet.current) {
+    label(line, "NOW", Font.heavySystemFont(9), c.accent);
+    label(line, currentText(top, 26), Font.semiboldSystemFont(11), c.text, 0.7);
+  }
+  const rest = (top.meet.current ? "·  " : "") + footerText(top) + (more ? "  ·  +" + more + " more" : "");
+  label(line, rest, Font.systemFont(10), c.dim, 0.7);
 }
 
 function messageWidget(title, body) {
@@ -478,45 +583,58 @@ function messageWidget(title, body) {
   return w;
 }
 
-// medium and large
-function wideWidget(model, maxRows) {
-  const c = C();
-  const w = new ListWidget();
-  w.backgroundColor = c.bg;
-  w.setPadding(11, 14, 9, 14);
-  const r = model.rider;
+const tag = (r) => [r.cat, "#" + r.no].filter(Boolean).join(" / ");
+const shortTag = (r) => [r.cat.replace(/ Grade$/, "").replace(/^Women/, "W").replace(/^Men/, "M"), "#" + r.no].filter(Boolean).join(" ");
 
+function pillRow(stack, m, c, width) {
+  const pills = stack.addStack();
+  pills.spacing = 3;
+  const total = m.events.length;
+  const pw = Math.max(3, Math.min(16, Math.floor((width - 3 * (total - 1)) / total)));
+  for (let i = 0; i < total; i++) {
+    const p = pills.addStack();
+    p.size = new Size(pw, 4);
+    p.cornerRadius = 2;
+    p.backgroundColor = i < m.done ? c.accent : c.off;
+  }
+}
+
+function nextLine(stack, m, c) {
+  const nt = nextText(m);
+  if (!nt) return false;
+  const nl = stack.addStack();
+  nl.centerAlignContent();
+  nl.spacing = 5;
+  if (m.next) label(nl, "NEXT", Font.heavySystemFont(9), c.blue);
+  label(nl, nt, Font.semiboldSystemFont(11), c.text, 0.7);
+  return true;
+}
+
+// one rider in full: name, latest result, their program
+function riderBlock(w, m, maxRows, c) {
+  const r = m.rider;
   const head = w.addStack();
   head.centerAlignContent();
   label(head, r.name, Font.boldSystemFont(17), c.text, 0.7);
   head.addSpacer();
-  label(head, [r.cat, "#" + r.no].filter(Boolean).join(" / "), Font.heavySystemFont(12), c.accent);
+  label(head, tag(r), Font.heavySystemFont(12), c.accent);
   w.addSpacer(3);
 
   const body = w.addStack();
   body.topAlignContent();
 
-  // left: latest result
   const left = body.addStack();
   left.layoutVertically();
   left.size = new Size(92, 0);
-  const latest = model.latest;
+  const latest = m.latest;
   label(left, "LATEST RESULT", Font.semiboldSystemFont(9), c.dim);
   label(left, latest ? latest.place : "–", Font.heavySystemFont(24), latest ? c.accent : c.dim, 0.6);
-  label(left, latest ? latest.short : "No results yet", Font.semiboldSystemFont(11), c.text, 0.7);
+  label(left, latest ? tail(latest.short, 16) : "No results yet", Font.semiboldSystemFont(11), c.text, 0.7);
   left.addSpacer(4);
-  const pills = left.addStack();
-  pills.spacing = 3;
-  const total = model.events.length;
-  const pw = Math.max(4, Math.min(16, Math.floor((88 - 3 * (total - 1)) / total)));
-  for (let i = 0; i < total; i++) {
-    const p = pills.addStack();
-    p.size = new Size(pw, 4);
-    p.cornerRadius = 2;
-    p.backgroundColor = i < model.done ? c.accent : c.off;
-  }
+  pillRow(left, m, c, 88);
   left.addSpacer(3);
-  label(left, model.done + " of " + total + " results", Font.systemFont(10), c.dim);
+  const total = m.events.length;
+  label(left, m.done + " of " + total + " results", Font.systemFont(10), c.dim);
 
   body.addSpacer(8);
   const rows = Math.min(maxRows, total);
@@ -525,13 +643,12 @@ function wideWidget(model, maxRows) {
   bar.backgroundColor = c.line;
   body.addSpacer(8);
 
-  // right: the rider's program
   const list = body.addStack();
   list.layoutVertically();
-  const nextIdx = model.events.findIndex((e) => e.state === "next");
+  const nextIdx = m.events.findIndex((e) => e.state === "next");
   let start = Math.max(0, total - rows);
   if (nextIdx >= 0) start = Math.min(Math.max(0, nextIdx - (rows - 2)), total - rows);
-  for (const ev of model.events.slice(start, start + rows)) {
+  for (const ev of m.events.slice(start, start + rows)) {
     const row = list.addStack();
     row.centerAlignContent();
     row.size = new Size(0, 15);
@@ -540,28 +657,52 @@ function wideWidget(model, maxRows) {
     num.addSpacer();
     label(num, ev.no, Font.mediumSystemFont(11), c.dim);
     row.addSpacer(7);
-    label(row, ev.short, Font.semiboldSystemFont(12), c.text, 0.75);
+    label(row, tail(ev.short, 19), Font.semiboldSystemFont(12), c.text, 0.75);
     row.addSpacer();
     const isRes = ev.state === "result";
     const st = isRes ? ev.place : ev.state === "next" ? "Next" : "Pending";
     label(row, st, Font.boldSystemFont(11), isRes ? c.accent : ev.state === "next" ? c.blue : c.text);
   }
+}
 
-  w.addSpacer();
+// one rider in two lines, for widgets that follow several
+function riderRow(w, m, c, tight) {
+  const big = tight ? 12 : 13;
+  const sub = tight ? 10 : 11;
+  const top = w.addStack();
+  top.centerAlignContent();
+  if (!m.rider) {
+    label(top, m.query, Font.boldSystemFont(big), c.text, 0.7);
+    top.addSpacer();
+    label(top, "not in start lists", Font.systemFont(sub), c.dim);
+    return;
+  }
+  label(top, m.rider.name, Font.boldSystemFont(big), c.text, 0.7);
+  top.addSpacer(6);
+  label(top, shortTag(m.rider), Font.heavySystemFont(9), c.accent);
+  top.addSpacer();
+  if (m.latest) {
+    label(top, tail(m.latest.short, 14), Font.systemFont(sub - 1), c.dim, 0.7);
+    top.addSpacer(5);
+  }
+  label(top, m.latest ? m.latest.place : "–", Font.heavySystemFont(big), m.latest ? c.accent : c.dim);
+
+  const bot = w.addStack();
+  bot.centerAlignContent();
+  bot.spacing = 5;
+  if (m.next) label(bot, "NEXT", Font.heavySystemFont(8), c.blue);
+  label(bot, nextText(m, "short"), Font.semiboldSystemFont(sub), m.next ? c.text : c.dim, 0.7);
+  bot.addSpacer();
+  pillRow(bot, m, c, 44);
+}
+
+function footer(w, top, c, more, withNext) {
   const foot = w.addStack();
   foot.centerAlignContent();
   const lines = foot.addStack();
   lines.layoutVertically();
-  const nt = nextText(model);
-  if (nt) {
-    const nl = lines.addStack();
-    nl.centerAlignContent();
-    nl.spacing = 5;
-    if (model.next) label(nl, "NEXT", Font.heavySystemFont(9), c.blue);
-    label(nl, nt, Font.semiboldSystemFont(11), c.text, 0.7);
-    lines.addSpacer(2);
-  }
-  label(lines, footerText(model), Font.systemFont(10), c.dim, 0.7);
+  if (withNext && nextLine(lines, withNext, c)) lines.addSpacer(2);
+  metaLine(lines, top, c, more);
   foot.addSpacer();
   const btn = foot.addStack();
   btn.size = new Size(24, 24);
@@ -574,57 +715,129 @@ function wideWidget(model, maxRows) {
   const img = btn.addImage(sym.image);
   img.imageSize = new Size(12, 12);
   img.tintColor = c.blue;
+}
+
+// medium and large
+function wideWidget(top, large) {
+  const c = C();
+  const w = new ListWidget();
+  w.backgroundColor = c.bg;
+  w.setPadding(11, 14, 9, 14);
+  const all = top.riders;
+
+  if (all.length === 1) {
+    riderBlock(w, all[0], large ? 16 : 5, c);
+    w.addSpacer();
+    footer(w, top, c, 0, all[0]);
+    return w;
+  }
+
+  if (large && all.length <= 2 && all.every((m) => m.rider)) {
+    all.forEach((m, i) => {
+      if (i) w.addSpacer();
+      riderBlock(w, m, 5, c);
+      w.addSpacer(4);
+      nextLine(w, m, c);
+    });
+    w.addSpacer();
+    footer(w, top, c, 0, null);
+    return w;
+  }
+
+  const max = large ? 9 : 4;
+  const shown = all.slice(0, max);
+  const tight = !large && shown.length > 3;
+  shown.forEach((m, i) => {
+    if (i) {
+      w.addSpacer(tight ? 2 : 4);
+      const rule = w.addStack();
+      rule.size = new Size(0, 1);
+      rule.backgroundColor = c.line;
+      rule.addSpacer();
+      w.addSpacer(tight ? 2 : 4);
+    }
+    riderRow(w, m, c, tight);
+  });
+  w.addSpacer();
+  footer(w, top, c, all.length - shown.length, null);
   return w;
 }
 
-function smallWidget(model) {
+function smallWidget(top) {
   const c = C();
   const w = new ListWidget();
   w.backgroundColor = c.bg;
   w.setPadding(12, 12, 10, 12);
-  const r = model.rider;
-  label(w, r.name, Font.boldSystemFont(14), c.text, 0.6);
-  label(w, [r.cat, "#" + r.no].filter(Boolean).join(" / "), Font.heavySystemFont(10), c.accent);
-  w.addSpacer();
-  const n = model.next;
-  if (n) {
-    label(w, "NEXT RACE", Font.semiboldSystemFont(9), c.blue);
-    label(w, "Ev " + n.no + " " + n.short, Font.boldSystemFont(14), c.text, 0.6);
-    label(w, nextText(model, true), Font.semiboldSystemFont(11), c.text, 0.7);
+  if (top.riders.length === 1) {
+    const m = top.riders[0];
+    const r = m.rider;
+    label(w, r.name, Font.boldSystemFont(14), c.text, 0.6);
+    label(w, tag(r), Font.heavySystemFont(10), c.accent);
+    w.addSpacer();
+    const n = m.next;
+    if (n) {
+      label(w, "NEXT RACE", Font.semiboldSystemFont(9), c.blue);
+      label(w, "Ev " + n.no + " " + tail(n.short, 16), Font.boldSystemFont(14), c.text, 0.6);
+      label(w, nextText(m, "when"), Font.semiboldSystemFont(11), c.text, 0.7);
+    } else {
+      label(w, "All races complete", Font.boldSystemFont(13), c.text, 0.6);
+    }
+    w.addSpacer();
+    const l = m.latest;
+    label(w, l ? "Last: " + l.place + " · " + tail(l.short, 14) : "No results yet", Font.semiboldSystemFont(11), l ? c.accent : c.dim, 0.6);
   } else {
-    label(w, "All races complete", Font.boldSystemFont(13), c.text, 0.6);
+    for (const m of top.riders.slice(0, 4)) {
+      const head = w.addStack();
+      head.centerAlignContent();
+      label(head, m.rider ? m.rider.name.split(" ")[0] : m.query, Font.boldSystemFont(12), c.text, 0.6);
+      head.addSpacer();
+      label(head, m.latest ? m.latest.place : "–", Font.heavySystemFont(12), m.latest ? c.accent : c.dim);
+      const n = m.next;
+      const line = !m.rider ? "not in start lists" : n ? "Ev " + n.no + " · " + nextText(m, "when") : "All done";
+      label(w, line, Font.semiboldSystemFont(10), n ? c.text : c.dim, 0.6);
+      w.addSpacer(3);
+    }
+    w.addSpacer();
   }
-  w.addSpacer();
-  const l = model.latest;
-  label(w, l ? "Last: " + l.place + " · " + l.short : "No results yet", Font.semiboldSystemFont(11), l ? c.accent : c.dim, 0.6);
-  label(w, footerText(model), Font.systemFont(9), c.dim, 0.6);
+  if (top.meet.current) label(w, "Now " + currentText(top, 18), Font.semiboldSystemFont(10), c.accent, 0.6);
+  label(w, footerText(top), Font.systemFont(9), c.dim, 0.6);
   return w;
 }
 
-function lockWidget(model) {
+function lockWidget(top) {
   const w = new ListWidget();
-  const n = model.next;
-  const l = model.latest;
   const add = (s, f) => {
     const t = w.addText(s);
     t.font = f;
     t.lineLimit = 1;
     t.minimumScaleFactor = 0.6;
   };
-  add(model.rider.name, Font.boldSystemFont(13));
-  add(n ? "Next: Ev " + n.no + " " + n.short : "All races complete", Font.semiboldSystemFont(12));
-  add((n ? nextText(model, true) : "") + (l ? (n ? " · " : "") + "Last " + l.place : ""), Font.systemFont(12));
+  if (top.riders.length === 1) {
+    const m = top.riders[0];
+    const n = m.next;
+    const l = m.latest;
+    add(m.rider.name, Font.boldSystemFont(13));
+    add(n ? "Next: Ev " + n.no + " " + tail(n.short, 16) : "All races complete", Font.semiboldSystemFont(12));
+    add((n ? nextText(m, "when") : "") + (l ? (n ? " · " : "") + "Last " + l.place : ""), Font.systemFont(12));
+  } else {
+    for (const m of top.riders.slice(0, 3)) {
+      const who = m.rider ? m.rider.name.split(" ")[0] : m.query;
+      const n = m.next;
+      add(who + ": " + (!m.rider ? "not found" : n ? "Ev " + n.no + " · " + nextText(m, "when") : "all done"), Font.semiboldSystemFont(12));
+    }
+  }
   return w;
 }
 
-function buildWidget(model, family) {
-  if (!model.rider) {
-    return messageWidget("Race Day", 'No rider matching "' + model.query + '" at ' + model.meet.short + ". Run the script in Scriptable to pick a rider.");
+function buildWidget(top, family) {
+  if (!top.riders.length) return messageWidget("Race Day", "Tap to choose a race and riders.");
+  if (!top.riders.some((m) => m.rider)) {
+    const who = top.riders.map((m) => '"' + m.query + '"').join(", ");
+    return messageWidget("Race Day", "No rider matching " + who + " at " + top.meet.short + ". Run the script in Scriptable to pick riders.");
   }
-  if (family === "small") return smallWidget(model);
-  if (family === "large" || family === "extraLarge") return wideWidget(model, 16);
-  if (family && family.startsWith("accessory")) return lockWidget(model);
-  return wideWidget(model, 5);
+  if (family === "small") return smallWidget(top);
+  if (family && family.startsWith("accessory")) return lockWidget(top);
+  return wideWidget(top, family === "large" || family === "extraLarge");
 }
 
 // ---------------------------------------------------------------------------
@@ -671,7 +884,7 @@ async function chooseRace(io, saved) {
   await io.save("config", saved);
 }
 
-async function chooseRider(io, saved) {
+async function addRider(io, saved) {
   const ask = new Alert();
   ask.title = "Find rider";
   ask.message = "Type part of the name, or leave blank to list everyone.";
@@ -682,6 +895,7 @@ async function chooseRider(io, saved) {
   const q = norm(ask.textFieldValue(0));
   const base = await resolveMeet(saved.meet, io, Date.now());
   const riders = (await listRiders(base, io)).filter((r) => !q || norm(r.name).includes(q));
+  let name = "";
   if (!riders.length) {
     const none = new Alert();
     none.title = "No riders found";
@@ -690,7 +904,7 @@ async function chooseRider(io, saved) {
     none.addAction("Save");
     none.addCancelAction("Cancel");
     if ((await none.presentAlert()) < 0) return;
-    saved.rider = clean(none.textFieldValue(0));
+    name = clean(none.textFieldValue(0));
   } else {
     let picked = null;
     const table = new UITable();
@@ -704,8 +918,21 @@ async function chooseRider(io, saved) {
     }
     await table.present();
     if (!picked) return;
-    saved.rider = picked.name;
+    name = picked.name;
   }
+  if (name && !saved.riders.some((r) => norm(r) === norm(name))) saved.riders.push(name);
+  await io.save("config", saved);
+}
+
+async function removeRider(io, saved) {
+  if (!saved.riders.length) return;
+  const a = new Alert();
+  a.title = "Remove rider";
+  saved.riders.forEach((r) => a.addDestructiveAction(r));
+  a.addCancelAction("Cancel");
+  const i = await a.presentSheet();
+  if (i < 0 || i >= saved.riders.length) return;
+  saved.riders.splice(i, 1);
   await io.save("config", saved);
 }
 
@@ -713,22 +940,24 @@ async function menu(io, saved) {
   for (;;) {
     const a = new Alert();
     a.title = "Race Day";
-    a.message = "Race: " + (saved.meetTitle || "Auto") + "\nRider: " + (saved.rider || "not set");
-    a.addAction("Choose rider");
+    a.message = "Race: " + (saved.meetTitle || "Auto") + "\nRiders: " + (saved.riders.join(", ") || "none yet");
+    a.addAction("Add rider");
+    a.addAction("Remove rider");
     a.addAction("Choose race");
     a.addAction("Preview widget");
     a.addAction("Open results in Safari");
     a.addCancelAction("Done");
     const i = await a.presentSheet();
     try {
-      if (i === 0) await chooseRider(io, saved);
-      else if (i === 1) await chooseRace(io, saved);
-      else if (i === 2 && saved.rider) {
+      if (i === 0) await addRider(io, saved);
+      else if (i === 1) await removeRider(io, saved);
+      else if (i === 2) await chooseRace(io, saved);
+      else if (i === 3 && saved.riders.length) {
         const model = await loadModel(parseParam("", saved), io, Date.now());
         await buildWidget(model, "medium").presentMedium();
-      } else if (i === 3) {
+      } else if (i === 4) {
         Safari.open(await resolveMeet(saved.meet, io, Date.now()));
-      } else return;
+      } else if (i < 0) return;
     } catch (e) {
       const err = new Alert();
       err.title = "Something went wrong";
@@ -741,13 +970,13 @@ async function menu(io, saved) {
 
 async function main() {
   const io = scriptableIO();
-  const saved = (await io.load("config")) || { meet: "auto", meetTitle: "Auto", rider: "" };
+  const saved = readConfig(await io.load("config"));
   const query = args.queryParameters || {};
   widgetParam = clean(args.widgetParameter || query.p);
   const cfg = parseParam(widgetParam, saved);
 
   if (!config.runsInWidget) {
-    if (query.refresh && cfg.rider) {
+    if (query.refresh && cfg.riders.length) {
       // refresh button: update the stored data, then get out of the way
       try {
         await loadModel(cfg, io, Date.now());
@@ -762,13 +991,13 @@ async function main() {
 
   let widget;
   let soon = false;
-  if (!cfg.rider) {
-    widget = messageWidget("Race Day", "Tap to choose a race and a rider.");
+  if (!cfg.riders.length) {
+    widget = messageWidget("Race Day", "Tap to choose a race and riders.");
   } else {
     try {
       const model = await loadModel(cfg, io, Date.now());
       widget = buildWidget(model, config.widgetFamily);
-      soon = !!model.next;
+      soon = model.riders.some((m) => m.next);
     } catch (e) {
       widget = messageWidget("Race Day", "Could not load results: " + String(e.message || e));
       soon = true;
