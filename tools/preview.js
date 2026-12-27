@@ -1,5 +1,5 @@
 // Dev tool: runs RaceDay.js outside Scriptable and writes an HTML preview.
-//   node tools/preview.js "Georgie Turnbull" [race] [--dir snapshotDir] [--out file.html]
+//   node tools/preview.js "Rider One, Rider Two" [race] [--dir snapshotDir] [--out file.html]
 // With --dir, URLs are read from files saved under that folder
 // (https://6-v.org/archive/a/b/x.json -> <dir>/archive/a/b/x.json, home page -> <dir>/index.html).
 const fs = require("fs");
@@ -14,7 +14,8 @@ const dir = opt("--dir");
 const out = opt("--out") || "preview.html";
 const nowArg = opt("--now");
 const now = nowArg ? Date.parse(nowArg) : Date.now();
-const [rider = "", meet = "auto"] = argv;
+const [riderArg = "", meet = "auto"] = argv;
+const riders = riderArg.split(/\s*,\s*/).filter(Boolean);
 
 // --- minimal stand-ins for the Scriptable drawing API ---
 class Color {
@@ -47,6 +48,13 @@ class ListWidget extends Stack {
 Object.assign(globalThis, { Color, Size, Font, SFSymbol, ListWidget, Script: undefined });
 const ScriptStub = { name: () => "RaceDay" };
 
+// like SwiftUI: a stack fills the width when it (or a child stack) holds a flexible spacer
+function greedy(n) {
+  if (!n.kids || (n.size && n.size.width)) return false;
+  if (n.dir === "row" && n.kids.some((k) => k.spacer === null)) return true;
+  return n.kids.some(greedy);
+}
+
 function html(n, parentDir) {
   if (n.spacer !== undefined) {
     return n.spacer == null ? '<div style="flex:1 1 0"></div>'
@@ -60,14 +68,15 @@ function html(n, parentDir) {
   let st = `display:flex;flex-direction:${n.dir};align-items:${n.align};min-width:0;box-sizing:border-box;`;
   if (n.size) {
     if (n.size.width) st += `width:${n.size.width}px;flex:0 0 auto;`;
-    if (n.size.height) st += `height:${n.size.height}px;`;
+    if (n.size.height) st += `height:${n.size.height}px;flex-shrink:0;`;
     if (n.align === "center") st += "justify-content:center;";
   }
   if (n.spacing) st += `gap:${n.spacing}px;`;
   if (n.pad) st += `padding:${n.pad.join("px ")}px;`;
   if (n.backgroundColor) st += `background:${n.backgroundColor.hex};`;
   if (n.cornerRadius) st += `border-radius:${n.cornerRadius}px;`;
-  const grow = n.kids.some((k) => k.spacer === null) && !(n.size && n.size.width) ? "flex:1 1 auto;align-self:stretch;" : "";
+  let grow = "";
+  if (greedy(n)) grow = parentDir === "row" ? "flex:1 1 0;" : "align-self:stretch;";
   return `<div style="${st}${grow}">${n.kids.map((k) => html(k, n.dir)).join("")}</div>`;
 }
 
@@ -97,13 +106,13 @@ const io = {
   const { core, buildWidget } = mod.exports;
   globalThis.Script = ScriptStub; // needed only for the refresh link
 
-  const model = await core.loadModel({ meet, rider }, io, now);
+  const model = await core.loadModel({ meet, riders }, io, now);
   const first = requests;
   requests = 0;
-  await core.loadModel({ meet, rider }, io, now + 60000);
-  console.log(JSON.stringify(model, null, 1));
+  await core.loadModel({ meet, riders }, io, now + 60000);
+  if (process.env.DUMP) console.log(JSON.stringify(model, null, 1));
   console.log("requests: first run", first, "/ next refresh", requests);
-  const sizes = { small: [158, 158], medium: [338, 158], large: [338, 354], accessoryRectangular: [160, 66] };
+  const sizes = { medium: [338, 158], small: [158, 158], large: [338, 354], accessoryRectangular: [160, 66] };
   const parts = Object.entries(sizes).map(([fam, [w, h]]) => {
     const tree = buildWidget(model, fam);
     return `<div class="w" style="width:${w}px;height:${h}px;background:${(tree.backgroundColor || { hex: "#333" }).hex}">${html(tree).replace('style="', 'style="width:100%;height:100%;')}</div>`;

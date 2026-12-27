@@ -1,6 +1,6 @@
 # Race Day widget
 
-An iPhone home-screen widget that follows one rider at a track carnival published on
+An iPhone home-screen widget that follows one or more riders at a track carnival published on
 [6-v.org](https://6-v.org): latest result, the rider's program for the day, and when
 their next race is on. It runs in the free [Scriptable](https://scriptable.app) app.
 
@@ -11,20 +11,26 @@ their next race is on. It runs in the free [Scriptable](https://scriptable.app) 
 3. Run the script once. A menu opens:
    - **Choose race** – lists the carnivals on the 6-v.org home page. **Auto** (the default)
      follows whichever one is on today, otherwise the next one coming up.
-   - **Choose rider** – search the start lists and pick a rider.
+   - **Add rider** – search the start lists and pick a rider.
    - **Preview widget** – shows what the widget will look like.
 4. Add a Scriptable widget to the home screen (medium is the main design; small, large and
    the lock-screen rectangle also work), long-press it, **Edit Widget**, and set **Script** to `RaceDay`.
 
 ### More than one rider
 
-Each widget can override the saved choice through its **Parameter** field:
+Use **Add rider** in the menu as many times as you like; **Remove rider** takes one off.
+One rider gets the full layout. With several, each rider gets two lines (latest result,
+next race and how far away it is): up to 4 on a medium widget, 9 on a large one. A large
+widget with exactly two riders shows both in full.
+
+Each widget can also override the saved choice through its **Parameter** field, so different
+widgets can follow different riders. Separate riders with commas:
 
 | Parameter | Follows |
 | --- | --- |
-| `Georgie Turnbull` | that rider, at the saved race |
+| `Georgie Turnbull, Jonathan Koke` | those riders, at the saved race |
 | `auto \| Georgie Turnbull` | that rider, at today's race |
-| `Shepparton \| Georgie Turnbull` | that rider, at the listed race whose name contains "Shepparton" |
+| `Shepparton \| Georgie Turnbull, Jonathan Koke` | those riders, at the listed race whose name contains "Shepparton" |
 | `https://6-v.org/archive/2027/track/vxmas/scc/ \| Georgie Turnbull` | that rider, at that exact meet |
 
 ## What it shows
@@ -53,4 +59,4 @@ Tapping anywhere else opens the setup menu.
 `tools/preview.js` runs the script under Node with stand-ins for Scriptable's drawing API and
 writes an approximate HTML preview:
 
-    node tools/preview.js "Georgie Turnbull" Shepparton --out preview.html
+    node tools/preview.js "Georgie Turnbull, Jonathan Koke" Shepparton --out preview.html
