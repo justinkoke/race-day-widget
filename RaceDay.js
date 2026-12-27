@@ -314,11 +314,36 @@ async function resolveMeet(meet, io, now) {
   return pick.base;
 }
 
+// Stored files can be from an older release (one rider, different shape) or damaged.
+// Anything that is not exactly what this version writes is thrown away and rebuilt.
+const isObj = (o) => !!o && typeof o === "object" && !Array.isArray(o);
+
+function validCache(cache, count) {
+  return (
+    isObj(cache) &&
+    isObj(cache.events) &&
+    typeof cache.fullAt === "number" &&
+    Object.values(cache.events).every((ce) => isObj(ce) && Array.isArray(ce.r) && ce.r.length === count)
+  );
+}
+
+function validModel(model, count) {
+  return (
+    isObj(model) &&
+    isObj(model.meet) &&
+    typeof model.meet.short === "string" &&
+    Array.isArray(model.riders) &&
+    model.riders.length === count &&
+    model.riders.every((m) => isObj(m) && Array.isArray(m.events) && typeof m.query === "string")
+  );
+}
+
 // One pass over the meet for every followed rider.
 // cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null per rider] } }
 async function syncRiders(base, riders, io, now) {
   const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
-  const cache = (await io.load(key)) || { fullAt: 0, events: {} };
+  let cache = await io.load(key);
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
   const index = parseIndex(await io.json(base + "index.json"), base);
   const full = now - cache.fullAt > FULL_SCAN_MS || !Object.keys(cache.events).length;
   const fetched = {};
@@ -326,23 +351,19 @@ async function syncRiders(base, riders, io, now) {
 
   for (let pass = 0; pass < 2; pass++) {
     // furthest "next race" among the riders: we watch the queue up to there
-    const found = riders.map(() => false);
     const pending = riders.map(() => -1);
     for (const e of index.events) {
       const ce = cache.events[e.id];
       if (!ce) continue;
       ce.r.forEach((row, k) => {
-        if (!row) return;
-        found[k] = true;
-        if (!ce.d && pending[k] < 0) pending[k] = e.pos;
+        if (row && !ce.d && pending[k] < 0) pending[k] = e.pos;
       });
     }
-    const known = found.every(Boolean);
     const nextPos = Math.max(-1, ...pending);
     const todo = index.events.filter((e) => {
       if (fetched[e.id]) return false;
       const ce = cache.events[e.id];
-      if (!ce || (full && pass === 0) || !known) return true;
+      if (!ce || (full && pass === 0)) return true;
       if (ce.r.some(Boolean)) return true; // the riders' own races: always fresh
       if (ce.d) return false; // finished, none of ours in it
       return ce.b || e.pos < nextPos; // undrawn finals, and the queue ahead
@@ -374,7 +395,8 @@ async function syncRiders(base, riders, io, now) {
     }
     return buildModel(index, view, q, now);
   });
-  return { meet: models[0].meet, updated: now, riders: models };
+  const meet = { short: index.short, title: index.title, status: index.status, base: index.base };
+  return { meet, updated: now, riders: models };
 }
 
 // Everything the widget needs. Falls back to the last good copy when offline.
@@ -387,7 +409,7 @@ async function loadModel(cfg, io, now) {
     return model;
   } catch (e) {
     const old = await io.load(key);
-    if (old) return Object.assign(old, { stale: true });
+    if (validModel(old, cfg.riders.length)) return Object.assign(old, { stale: true });
     throw e;
   }
 }
@@ -413,12 +435,21 @@ async function listRiders(base, io) {
 const splitRiders = (str) => clean(str).split(/\s*[,;]\s*/).filter(Boolean);
 
 function savedRiders(saved) {
-  if (!saved) return [];
-  return (saved.riders || (saved.rider ? [saved.rider] : [])).slice();
+  if (!isObj(saved)) return [];
+  const list = Array.isArray(saved.riders) ? saved.riders : [saved.riders, saved.rider]; // "rider": first release
+  return list.filter((r) => typeof r === "string").map(clean).filter(Boolean);
+}
+
+// The saved choices, whatever state the file is in
+function readConfig(raw) {
+  const saved = isObj(raw) ? raw : {};
+  const meet = typeof saved.meet === "string" && clean(saved.meet) ? clean(saved.meet) : "auto";
+  const meetTitle = typeof saved.meetTitle === "string" && meet !== "auto" ? saved.meetTitle : meet === "auto" ? "Auto" : meet;
+  return { meet, meetTitle, riders: savedRiders(saved) };
 }
 
 function parseParam(param, saved) {
-  const cfg = { meet: (saved && saved.meet) || "auto", riders: savedRiders(saved) };
+  const cfg = { meet: readConfig(saved).meet, riders: savedRiders(saved) };
   const p = clean(param);
   if (!p) return cfg;
   const i = p.lastIndexOf("|");
@@ -491,7 +522,8 @@ function label(stack, str, font, color, scale) {
 let widgetParam = ""; // so the refresh button refreshes this widget's rider
 
 function runUrl(extra) {
-  return "scriptable:///run/" + encodeURIComponent(Script.name()) + (extra || "");
+  const name = typeof Script !== "undefined" ? Script.name() : "RaceDay";
+  return "scriptable:///run/" + encodeURIComponent(name) + (extra || "");
 }
 
 function footerText(model) {
@@ -757,6 +789,7 @@ function lockWidget(top) {
 }
 
 function buildWidget(top, family) {
+  if (!top.riders.length) return messageWidget("Race Day", "Tap to choose a race and riders.");
   if (!top.riders.some((m) => m.rider)) {
     const who = top.riders.map((m) => '"' + m.query + '"').join(", ");
     return messageWidget("Race Day", "No rider matching " + who + " at " + top.meet.short + ". Run the script in Scriptable to pick riders.");
@@ -857,7 +890,7 @@ async function removeRider(io, saved) {
   saved.riders.forEach((r) => a.addDestructiveAction(r));
   a.addCancelAction("Cancel");
   const i = await a.presentSheet();
-  if (i < 0) return;
+  if (i < 0 || i >= saved.riders.length) return;
   saved.riders.splice(i, 1);
   await io.save("config", saved);
 }
@@ -896,9 +929,7 @@ async function menu(io, saved) {
 
 async function main() {
   const io = scriptableIO();
-  const saved = (await io.load("config")) || { meet: "auto", meetTitle: "Auto" };
-  saved.riders = savedRiders(saved);
-  delete saved.rider;
+  const saved = readConfig(await io.load("config"));
   const query = args.queryParameters || {};
   widgetParam = clean(args.widgetParameter || query.p);
   const cfg = parseParam(widgetParam, saved);
