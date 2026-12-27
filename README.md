@@ -40,7 +40,10 @@ widgets can follow different riders. Separate riders with commas:
 - **Next** line: event number and name, how many races are still to run before it, and a rough
   clock time. The site publishes a running order but no start times, so the time is an estimate
   from how quickly recent results have been coming in; it only appears while racing is under way.
-- Meet name, time of the last update, and the result status (Provisional / Final).
+- **Now** line: the race the meet is up to — the first one without a result after the latest
+  result published. It appears once racing has started and goes when the program is finished.
+- Meet name and time of the last update. Before and after racing, the result status
+  (Provisional / Final) is shown as well.
 
 ## Refreshing
 
