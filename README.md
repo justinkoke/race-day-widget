@@ -1,0 +1,56 @@
+# Race Day widget
+
+An iPhone home-screen widget that follows one rider at a track carnival published on
+[6-v.org](https://6-v.org): latest result, the rider's program for the day, and when
+their next race is on. It runs in the free [Scriptable](https://scriptable.app) app.
+
+## Install
+
+1. Install **Scriptable** from the App Store.
+2. In Scriptable tap **+**, paste in the contents of [`RaceDay.js`](RaceDay.js), and name the script `RaceDay`.
+3. Run the script once. A menu opens:
+   - **Choose race** – lists the carnivals on the 6-v.org home page. **Auto** (the default)
+     follows whichever one is on today, otherwise the next one coming up.
+   - **Choose rider** – search the start lists and pick a rider.
+   - **Preview widget** – shows what the widget will look like.
+4. Add a Scriptable widget to the home screen (medium is the main design; small, large and
+   the lock-screen rectangle also work), long-press it, **Edit Widget**, and set **Script** to `RaceDay`.
+
+### More than one rider
+
+Each widget can override the saved choice through its **Parameter** field:
+
+| Parameter | Follows |
+| --- | --- |
+| `Georgie Turnbull` | that rider, at the saved race |
+| `auto \| Georgie Turnbull` | that rider, at today's race |
+| `Shepparton \| Georgie Turnbull` | that rider, at the listed race whose name contains "Shepparton" |
+| `https://6-v.org/archive/2027/track/vxmas/scc/ \| Georgie Turnbull` | that rider, at that exact meet |
+
+## What it shows
+
+- **Latest result** and a progress bar of results so far.
+- The rider's races in program order, each with a placing, **Next** or **Pending**.
+- **Next** line: event number and name, how many races are still to run before it, and a rough
+  clock time. The site publishes a running order but no start times, so the time is an estimate
+  from how quickly recent results have been coming in; it only appears while racing is under way.
+- Meet name, time of the last update, and the result status (Provisional / Final).
+
+## Refreshing
+
+iOS decides when widgets refresh (typically every 5–15 minutes; the script asks for 5 while the
+rider still has races to go). The round button opens Scriptable to fetch fresh data straight away.
+Tapping anywhere else opens the setup menu.
+
+## Limits
+
+- Only meets with an event index (track carnivals) are supported; road races on the site use a
+  different report layout and are left out of the race list.
+- Riders are matched by name as printed in the start list.
+
+## Development
+
+`tools/preview.js` runs the script under Node with stand-ins for Scriptable's drawing API and
+writes an approximate HTML preview:
+
+    node tools/preview.js "Georgie Turnbull" Shepparton --out preview.html
