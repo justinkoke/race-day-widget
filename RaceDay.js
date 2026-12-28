@@ -15,6 +15,7 @@ const SITE = "https://6-v.org";
 const FULL_SCAN_MS = 30 * 60 * 1000; // re-read every event this often
 const MEETS_MS = 3 * 60 * 60 * 1000; // re-read the race list this often
 const BATCH = 8; // parallel requests
+const UPCOMING_MAX = 24; // races kept for the large widget's "upcoming" list
 
 // ---------------------------------------------------------------------------
 // Data: parsing and model (no Scriptable APIs in this section)
@@ -347,6 +348,21 @@ function currentEvents(index, events, count) {
   return index.events.filter((e) => e.pos > lastDone && !(events[e.id] && events[e.id].d)).slice(0, count);
 }
 
+// The program still to run, in order: the whole program before racing starts, then every
+// race without a result after the latest one that has one. "who" is the followed riders
+// in each race, by first name.
+function upcomingEvents(index, events, count) {
+  let lastDone = -1;
+  for (const e of index.events) if (events[e.id] && events[e.id].d) lastDone = e.pos;
+  return index.events
+    .filter((e) => e.pos > lastDone && !(events[e.id] && events[e.id].d))
+    .slice(0, count)
+    .map((e) => {
+      const rows = (events[e.id] && events[e.id].r) || [];
+      return { no: e.no, name: e.name, who: rows.filter(Boolean).map((r) => niceName(r.name).split(" ")[0]) };
+    });
+}
+
 // One pass over the meet for every followed rider.
 // cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null per rider] } }
 async function syncRiders(base, riders, io, now) {
@@ -410,6 +426,8 @@ async function syncRiders(base, riders, io, now) {
   const meet = {
     short: index.short, title: index.title, status: index.status, base: index.base,
     current: cur ? { no: cur.no, name: cur.name } : null,
+    upcoming: upcomingEvents(index, cache.events, UPCOMING_MAX),
+    upcomingTotal: upcomingEvents(index, cache.events, Infinity).length,
   };
   return { meet, updated: now, riders: models };
 }
@@ -559,15 +577,15 @@ function compact(name, max) {
 
 const currentText = (model, max) => "Ev " + model.meet.current.no + " " + compact(model.meet.current.name, max);
 
-function metaLine(stack, top, c, more) {
+function metaLine(stack, top, c, more, hideNow) {
   const line = stack.addStack();
   line.centerAlignContent();
   line.spacing = 5;
-  if (top.meet.current) {
+  if (top.meet.current && !hideNow) {
     label(line, "NOW", Font.heavySystemFont(9), c.accent);
     label(line, currentText(top, 26), Font.semiboldSystemFont(11), c.text, 0.7);
   }
-  const rest = (top.meet.current ? "·  " : "") + footerText(top) + (more ? "  ·  +" + more + " more" : "");
+  const rest = (top.meet.current && !hideNow ? "·  " : "") + footerText(top) + (more ? "  ·  +" + more + " more" : "");
   label(line, rest, Font.systemFont(10), c.dim, 0.7);
 }
 
@@ -696,13 +714,13 @@ function riderRow(w, m, c, tight) {
   pillRow(bot, m, c, 44);
 }
 
-function footer(w, top, c, more, withNext) {
+function footer(w, top, c, more, withNext, hideNow) {
   const foot = w.addStack();
   foot.centerAlignContent();
   const lines = foot.addStack();
   lines.layoutVertically();
   if (withNext && nextLine(lines, withNext, c)) lines.addSpacer(2);
-  metaLine(lines, top, c, more);
+  metaLine(lines, top, c, more, hideNow);
   foot.addSpacer();
   const btn = foot.addStack();
   btn.size = new Size(24, 24);
@@ -717,6 +735,50 @@ function footer(w, top, c, more, withNext) {
   img.tintColor = c.blue;
 }
 
+// The program still to run, for the large widget. The race on now is marked, and races
+// with a followed rider are highlighted and tagged with their first names.
+const UPCOMING_ROW = 14;
+
+function upcomingList(w, top, rows, c) {
+  const list = (top.meet.upcoming || []).slice(0, rows);
+  if (!list.length) return false;
+  const live = !!top.meet.current;
+  const head = w.addStack();
+  head.centerAlignContent();
+  label(head, live ? "UPCOMING" : "PROGRAM", Font.heavySystemFont(9), c.dim);
+  head.addSpacer();
+  const left = Math.max(top.meet.upcomingTotal || 0, (top.meet.upcoming || []).length) - list.length;
+  if (left > 0) label(head, "+" + left + " more", Font.systemFont(9), c.dim);
+  w.addSpacer(2);
+  list.forEach((ev, i) => {
+    const mine = ev.who.length > 0;
+    const now = live && i === 0;
+    const row = w.addStack();
+    row.centerAlignContent();
+    row.size = new Size(0, UPCOMING_ROW);
+    const num = row.addStack();
+    num.size = new Size(22, 0);
+    num.addSpacer();
+    label(num, ev.no, Font.mediumSystemFont(10), mine ? c.accent : c.dim);
+    row.addSpacer(7);
+    const font = mine || now ? Font.boldSystemFont(11) : Font.systemFont(11);
+    label(row, compact(ev.name, 30), font, mine ? c.accent : c.text, 0.75);
+    row.addSpacer();
+    const tag = [now ? "NOW" : "", tail(ev.who.join(", "), 22)].filter(Boolean).join(" · ");
+    if (tag) label(row, tag, Font.heavySystemFont(9), mine ? c.accent : c.blue);
+  });
+  return true;
+}
+
+// Height of the large widget in points. Scriptable does not report it, so go by the
+// screen: 345 on the smallest phones, 354 on most, 382 on the Plus / Pro Max sizes.
+function largeHeight() {
+  if (typeof Device === "undefined") return 345;
+  const s = Device.screenSize();
+  const long = Math.max(s.width, s.height);
+  return long >= 926 ? 382 : long >= 844 ? 354 : 345;
+}
+
 // medium and large
 function wideWidget(top, large) {
   const c = C();
@@ -725,28 +787,47 @@ function wideWidget(top, large) {
   w.setPadding(11, 14, 9, 14);
   const all = top.riders;
 
+  if (large) {
+    // Riders at the top, then as much of the coming program as fits
+    let room = largeHeight() - 20 - 26 - 22; // widget - padding - footer - list heading and gaps
+    let more = 0;
+    if (all.length === 1) {
+      riderBlock(w, all[0], 5, c);
+      w.addSpacer(4);
+      nextLine(w, all[0], c);
+      room -= 24 + Math.max(76, Math.min(5, all[0].events.length) * 15) + 4 + 15;
+    } else {
+      const shown = all.slice(0, 6);
+      more = all.length - shown.length;
+      shown.forEach((m, i) => {
+        if (i) {
+          w.addSpacer(3);
+          const rule = w.addStack();
+          rule.size = new Size(0, 1);
+          rule.backgroundColor = c.line;
+          rule.addSpacer();
+          w.addSpacer(3);
+        }
+        riderRow(w, m, c, false);
+      });
+      room -= shown.length * 39 - 7;
+    }
+    w.addSpacer(8);
+    const listed = upcomingList(w, top, Math.max(0, Math.floor(room / UPCOMING_ROW)), c);
+    w.addSpacer();
+    footer(w, top, c, more, null, listed);
+    return w;
+  }
+
   if (all.length === 1) {
-    riderBlock(w, all[0], large ? 16 : 5, c);
+    riderBlock(w, all[0], 5, c);
     w.addSpacer();
     footer(w, top, c, 0, all[0]);
     return w;
   }
 
-  if (large && all.length <= 2 && all.every((m) => m.rider)) {
-    all.forEach((m, i) => {
-      if (i) w.addSpacer();
-      riderBlock(w, m, 5, c);
-      w.addSpacer(4);
-      nextLine(w, m, c);
-    });
-    w.addSpacer();
-    footer(w, top, c, 0, null);
-    return w;
-  }
-
-  const max = large ? 9 : 4;
-  const shown = all.slice(0, max);
-  const tight = !large && shown.length > 3;
+  const shown = all.slice(0, 4);
+  const tight = shown.length > 3;
   shown.forEach((m, i) => {
     if (i) {
       w.addSpacer(tight ? 2 : 4);

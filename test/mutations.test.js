@@ -369,6 +369,93 @@ test("the race on now follows the program, even after our riders have finished",
   assert.equal(await nowLine(), null, "program finished");
 });
 
+// rows of the large widget's list: [event number, name, tag or undefined]
+function upcomingRows(run) {
+  const t = run.texts;
+  const start = Math.max(t.indexOf("UPCOMING"), t.indexOf("PROGRAM"));
+  if (start < 0) return null;
+  const rows = [];
+  let i = start + 1;
+  if (/^\+\d+ more$/.test(t[i])) i++;
+  while (/^\d+$/.test(t[i])) {
+    const row = [t[i], t[i + 1]];
+    i += 2;
+    if (!/^\d+$/.test(t[i]) && i < t.length - 1 && /^(NOW|[A-Z][a-z']+)/.test(t[i]) && !t[i].includes(":")) row.push(t[i++]);
+    rows.push(row);
+  }
+  return rows;
+}
+
+test("large widget lists the races still to come, with our riders marked", async () => {
+  const { site, phone } = setup();
+  await follow(phone, ["ava", "Ava Stone"], ["zoe", "Zoe Hartmann"]);
+  let large = clean(await phone.widget("large"));
+  assert.ok(shows(large, "PROGRAM"), "before racing it is the program from the top");
+  assert.deepEqual(upcomingRows(large).slice(0, 2), [["1", "W11 Heart Starter", "Ava"], ["2", "M13 A Grade Heart Starter"]]);
+
+  site.finish("Alpha", "event_w11ra");
+  site.finish("Alpha", "event_m13ara");
+  large = clean(await phone.widget("large"));
+  assert.deepEqual(upcomingRows(large), [
+    ["3", "W11 Win and Out", "NOW · Ava"],
+    ["4", "M13 A Reverse Win and Out"],
+    ["5", "Women A Grade Heart Starter", "Zoe"],
+    ["6", "W11 Derby Final", "Ava"],
+    ["7", "M13 Points Race Final"],
+    ["8", "Memorial W11 Wheelrace Final", "Ava"],
+    ["9", "Open Wheelrace Final"],
+    ["10", "Women A Grade Scratch", "Zoe"],
+  ]);
+  for (const f of ["small", "medium"]) assert.ok(!shows(clean(await phone.widget(f)), "UPCOMING"), f + " has no list");
+
+  // a final is drawn with both riders in it; a race run out of order drops out
+  site.draw("Alpha", "event_mwrf", ["zoe", "ava", "ben"]);
+  site.finish("Alpha", "event_w11de");
+  large = clean(await phone.widget("large"));
+  assert.deepEqual(upcomingRows(large).map((r) => r[0]), ["7", "8", "9", "10"]);
+  assert.deepEqual(upcomingRows(large)[2], ["9", "Open Wheelrace Final", "Ava, Zoe"]);
+
+  for (const e of site.meet("Alpha").events) if (!e.result) site.finish("Alpha", e.id);
+  large = clean(await phone.widget("large"));
+  assert.equal(upcomingRows(large), null, "nothing listed once the program is finished");
+});
+
+test("large widget: the list gives way to riders, and fills the space it has", async () => {
+  const { site, phone } = setup();
+  const program = site.meet("Alpha").events;
+  for (let i = 0; i < 30; i++) program.push({ id: "event_x" + i, no: String(11 + i), name: "M15 A Grade Scratch " + i, laps: "6 Laps", starters: [], result: null, serial: 0 });
+  site.finish("Alpha", "event_w11ra");
+  const counts = [];
+  for (const riders of [["Ava Stone"], ["Ava Stone", "Ben Okoro"], ["Ava Stone", "Ben Okoro", "Zoe Hartmann", "Cleo Marsh", "Dev Patel", "Finn Adams", "Mia O'Connor-Lee"]]) {
+    phone.write("config", { meet: "auto", riders });
+    const large = clean(await phone.widget("large"));
+    const rows = upcomingRows(large);
+    counts.push(rows.length);
+    assert.equal(rows[0][0], "2");
+    assert.ok(large.texts.includes("+" + (39 - rows.length) + " more"), "says how many more are not shown");
+  }
+  assert.ok(counts[1] > counts[0], "two compact riders leave more room than one in full: " + counts);
+  assert.ok(counts[2] >= 3 && counts[2] < counts[1], "many riders still leave a few rows: " + counts);
+  assert.ok(counts[1] >= 12, "expected a long list with two riders: " + counts);
+});
+
+test("large widget: a stored copy from before the list existed still draws offline", async () => {
+  const { site, phone } = setup();
+  await follow(phone, ["ava", "Ava Stone"]);
+  clean(await phone.widget("large"));
+  for (const p of [...phone.files.keys()]) {
+    const name = p.replace("/docs/RaceDay/", "").replace(".json", "");
+    if (!name.startsWith("model-")) continue;
+    const data = phone.read(name);
+    delete data.meet.upcoming;
+    delete data.meet.upcomingTotal;
+    phone.write(name, data);
+  }
+  site.down = true;
+  const large = clean(await phone.widget("large"));
+  assert.ok(shows(large, "Ava Stone") && shows(large, "Offline"));
+});
+
 // Random walks over every kind of change, redrawing after each step.
 test("random sequences of changes", async () => {
   let seed = 20261227;
