@@ -60,6 +60,19 @@ const mem = {};
 let demoSite = null;
 if (demo != null) {
   demoSite = require("../test/site").createSite();
+  // a longer afternoon than the tests need, so lists have something to fill
+  const extra = [
+    ["M13 A Grade Scratch", ["ben", "dev", "finn"]], ["W11 Scratch", ["ava", "cleo", "mia"]], ["Women A Grade Points", ["zoe"]],
+    ["M15 A Grade Heart Starter", []], ["M15 B Grade Heart Starter", []], ["W15 Heart Starter", []], ["M17 A Grade Win and Out", []],
+    ["W17 Win and Out", []], ["M13 A Grade Derby Final", ["ben", "finn"]], ["W11 Wheelrace Final 2", ["ava", "mia"]],
+    ["Men Under 15 Points Race Final", []], ["Women Under 15 Points Race Final", []], ["M17 A Grade Scratch", []],
+    ["Women A Grade Keirin Final", ["zoe"]], ["Men A Grade Keirin Final", []], ["Open Elimination", ["zoe", "ben"]],
+    ["M15 A Grade Wheelrace Final", []], ["W15 Wheelrace Final", []], ["Men A Grade Scratch", []], ["Club Championship", []],
+  ];
+  const program = demoSite.meets[0].events;
+  extra.forEach(([name, starters], i) => {
+    program.push({ id: "event_x" + i, no: String(program.length + 1), name, laps: "6\u2006Laps", starters, result: null, serial: 0 });
+  });
   demoSite.meets[0].events.slice(0, parseInt(demo, 10)).forEach((e, i, done) => {
     demoSite.finish("Alpha", e.id);
     e.serial = Math.floor(Date.now() / 1000) - 60 - (done.length - 1 - i) * 240; // one every 4 min, the last a minute ago

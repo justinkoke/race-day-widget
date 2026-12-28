@@ -24,8 +24,7 @@ their next race is on. It runs in the free [Scriptable](https://scriptable.app) 
 
 Use **Add rider** in the menu as many times as you like; **Remove rider** takes one off.
 One rider gets the full layout. With several, each rider gets two lines (latest result,
-next race and how far away it is): up to 4 on a medium widget, 9 on a large one. A large
-widget with exactly two riders shows both in full.
+next race and how far away it is): up to 4 on a medium widget, 6 on a large one.
 
 Each widget can also override the saved choice through its **Parameter** field, so different
 widgets can follow different riders. Separate riders with commas:
@@ -46,6 +45,10 @@ widgets can follow different riders. Separate riders with commas:
   from how quickly recent results have been coming in; it only appears while racing is under way.
 - **Now** line: the race the meet is up to — the first one without a result after the latest
   result published. It appears once racing has started and goes when the program is finished.
+- **Upcoming** list (large widget only): the rest of the space is filled with the races still
+  to run, in program order, starting with the one on now. Races with a followed rider are
+  highlighted and tagged with the rider's first name, and "+N more" says how many are not shown.
+  Before racing starts it lists the program from the top.
 - Meet name and time of the last update. Before and after racing, the result status
   (Provisional / Final) is shown as well.
 

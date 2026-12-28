@@ -74,7 +74,10 @@ class ListWidget extends Stack {
   async presentLarge() { this.presented.push("large"); }
 }
 
-const drawing = { Color, Size, Font, SFSymbol, ListWidget };
+// an iPhone with a 6.1" screen unless a test says otherwise
+const Device = { screenSize: () => new Size(390, 844) };
+
+const drawing = { Color, Size, Font, SFSymbol, ListWidget, Device };
 
 // every string drawn on a widget, in order
 function texts(node, out = []) {
@@ -85,7 +88,7 @@ function texts(node, out = []) {
 
 const GLOBALS = [
   "module", "Script", "args", "config", "FileManager", "Request", "Alert", "UITable", "UITableRow",
-  "Safari", "App", "Color", "Size", "Font", "SFSymbol", "ListWidget",
+  "Safari", "App", "Device", "Color", "Size", "Font", "SFSymbol", "ListWidget",
 ];
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
