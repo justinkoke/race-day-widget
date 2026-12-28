@@ -26,7 +26,8 @@ race list and rider code come from there; the Tasker widget is new. Unofficial.
 
 - Tap the widget to refresh it. Tap the rider's name to change rider or race.
 - It checks every 5 minutes during racing and less often otherwise.
-- **+ break**: a break is listed before the race, so expect it later than shown.
+- **or later**: a break is listed before the race and isn't included in the time.
+- **+25m after start**: racing hasn't begun; about 25 minutes after the first race.
 - Text too big or small? In Tasker's **Vars** tab add `%RNScale` and set it to, say, `0.9` or `1.2`.
 
 ## Rebuild

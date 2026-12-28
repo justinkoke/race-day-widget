@@ -33,8 +33,11 @@ To follow another rider in a second widget, set its **Parameter** to `Ava Stone`
 ## Good to know
 
 - "On now" is the first event after the latest published result, so it lags if results are late.
-- The site publishes no start times. The estimate comes from how quickly recent results have
-  appeared, so it is rougher the further away the race is.
-- **+ break** means a break or presentation is listed before the race. Its length isn't
-  published, so expect the race later than shown.
+- The site publishes no start times. The estimate uses the listed length of each race still to
+  run and how fast today is going, so it is rougher the further away the race is.
+- **or later** means a break or presentation is listed before the race. Its length isn't
+  published and isn't included, so the race could be well after the time shown.
+- **+25m after start** is shown before racing begins: about 25 minutes after the first race.
+- **if resuming** means there has been no result for 45 minutes: the time assumes racing
+  starts again now.
 - iOS decides when widgets refresh. Check the "Updated" time.

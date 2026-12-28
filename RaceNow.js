@@ -22,6 +22,7 @@ const SITE = "https://6-v.org";
 const FULL_SCAN_MS = 30 * 60 * 1000; // re-read every event this often
 const MEETS_MS = 3 * 60 * 60 * 1000; // re-read the race list this often
 const PAUSED_MS = 45 * 60 * 1000; // no result for this long = meet is paused
+const STOPPED_MS = 3 * 60 * 60 * 1000; // no result for this long = finished for the day
 const BATCH = 8; // parallel requests
 const LOOKAHEAD = 8; // events past the last result to check for new results
 
@@ -99,6 +100,14 @@ function parseMeetLinks(html) {
   return out;
 }
 
+// Usual seconds from one result to the next for a race listed as "8 Laps" or "600m".
+// Fitted to the result times of the December 2026 Shepparton carnival.
+function usualSecs(length) {
+  const m = clean(length).match(/^([\d.]+)\s*(laps?|m)\b/i);
+  const laps = !m ? 5 : /^m/i.test(m[2]) ? parseFloat(m[1]) / 400 : parseFloat(m[1]);
+  return 150 + 25 * Math.min(laps, 60);
+}
+
 function parseIndex(json, base) {
   const rep = json.report || {};
   const str = rep.strings || {};
@@ -112,7 +121,7 @@ function parseIndex(json, base) {
       if (events.length && BREAK_RE.test(clean(l[2]))) brk = true;
       continue;
     }
-    events.push({ pos: events.length, no: clean(l[0]), name: clean(l[2]), id: l[4], brk });
+    events.push({ pos: events.length, no: clean(l[0]), name: clean(l[2]), id: l[4], brk, secs: usualSecs(l[3]) });
     brk = false;
   }
   return {
@@ -148,38 +157,43 @@ function parseEvent(json) {
   return { done, blank, serial: parseFloat((json.report || {}).serialno) || 0, rows };
 }
 
-function median(a) {
-  const s = a.slice().sort((x, y) => x - y);
-  const n = s.length;
-  return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
-}
-
-// Typical seconds per race, from when the latest results were published.
-// Skips results published together, and gaps over 15 minutes (breaks).
-function pace(serials) {
-  const s = serials.filter(Boolean).sort((a, b) => a - b).slice(-13);
-  const gaps = [];
-  for (let i = 1; i < s.length; i++) {
-    const g = s[i] - s[i - 1];
-    if (g > 20 && g < 15 * 60) gaps.push(g);
+// How fast today is going against the usual times: 1 = as usual, 1.2 = 20% slower.
+// done: [{ s: result time, secs, brk }] in program order. Uses the latest 12 results,
+// leaves out breaks, and starts from "as usual" so it works from the first result.
+function pace(done) {
+  const START = 4 * 275; // counts as about four races run at the usual pace
+  let took = START;
+  let usual = START;
+  let open = false; // the last gap was counted, so results posted with it belong to it
+  for (let i = Math.max(1, done.length - 12); i < done.length; i++) {
+    const g = done[i].s - done[i - 1].s;
+    if (g >= 0 && g <= 20) {
+      if (open) usual += done[i].secs;
+      continue;
+    }
+    open = g > 20 && g < 15 * 60 && !done[i].brk;
+    if (open) {
+      took += g;
+      usual += done[i].secs;
+    }
   }
-  return gaps.length >= 3 ? median(gaps) : null;
+  return Math.min(2, Math.max(0.6, took / usual));
 }
 
 // events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
 function buildModel(index, events, riderQuery, now) {
   const at = (e) => events[e.id] || {};
   let lastDone = -1;
-  const serials = [];
+  const done = [];
   for (const e of index.events) {
     if (!at(e).d) continue;
     lastDone = e.pos;
-    serials.push(at(e).s);
+    done.push({ s: at(e).s, secs: e.secs, brk: e.brk });
   }
   // The meet is up to the first event after the last one with a result.
   // Earlier events without a result were skipped, or are waiting on the judges.
   const current = index.events[lastDone + 1] || null;
-  const lastAt = Math.max(0, ...serials.filter(Boolean)) * 1000;
+  const lastAt = Math.max(0, ...done.map((x) => x.s || 0)) * 1000;
   const started = lastDone >= 0;
   const running = started && !!current && now - lastAt < PAUSED_MS;
 
@@ -208,13 +222,19 @@ function buildModel(index, events, riderQuery, now) {
     breakNow: started && !!current && current.brk,
     breakAhead: started && !!next && index.events.some((e) => e.brk && e.pos > lastDone && e.pos <= next.pos),
     ahead: next ? next.pos - lastDone - 1 : null,
-    eta: null,
+    eta: null, // clock time
+    afterStart: null, // before racing starts: time from the first race, in ms
   };
 
-  const p = pace(serials);
-  if (next && running && p && model.ahead > 0) {
+  if (next && model.ahead > 0) {
+    const p = pace(done) * 1000;
+    const before = index.events.slice(lastDone + 1, next.pos).map((e) => e.secs * p);
+    const all = before.reduce((x, y) => x + y, 0);
+    if (!started) model.afterStart = all;
     // If the race on now is overdue, the ones after it still need their time
-    model.eta = Math.max(lastAt + model.ahead * p * 1000, now + (model.ahead - 1) * p * 1000);
+    else if (running) model.eta = Math.max(lastAt + all, now + all - before[0]);
+    // Long gap: the best guess is as if racing resumes now. Not overnight.
+    else if (now - lastAt < STOPPED_MS) model.eta = now + all;
   }
   return model;
 }
@@ -348,7 +368,10 @@ async function syncRider(base, rider, io, now) {
       try {
         const pe = parseEvent(await io.json(base + e.id + ".json"));
         const row = pe.rows.find((r) => matchRider(r.name, rider)) || null;
-        cache.events[e.id] = { d: pe.done, b: pe.blank, s: pe.serial, r: row && { name: row.name } };
+        // Keep the time a result first appeared: the site re-stamps old results
+        const was = cache.events[e.id];
+        const at = was && was.d && was.s ? was.s : pe.serial;
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: row && { name: row.name } };
       } catch (err) {
         failed++;
       }
@@ -438,16 +461,19 @@ function words(m) {
     if (m.ahead > 0) w.away = "in " + m.ahead + (m.ahead === 1 ? " race" : " races");
     else w.away = m.breakNow ? "after break" : m.running ? "on now" : m.started ? "up next" : "first race";
 
-    if (m.ahead === 0 && m.running) {
-      w.time = m.breakNow ? "Next" : "Now";
+    if (m.ahead === 0 && m.started) {
+      w.time = m.breakNow || !m.running ? "Next" : "Now";
     } else if (m.eta) {
       w.time = "~" + clock(m.eta);
-      w.timeNote = m.breakAhead ? "+ break" : "";
+      w.timeNote = m.breakAhead ? "or later" : m.running ? "" : "if resuming";
     } else if (!m.started && m.meet.dateMs > m.updated) {
       w.time = dayMonth(m.meet.dateMs);
       w.timeNote = "race day";
+    } else if (m.afterStart) {
+      w.time = "+" + Math.round(m.afterStart / 60000) + "m";
+      w.timeNote = "after start";
     } else {
-      w.timeNote = !m.started ? "not started" : !m.running ? "meet paused" : "too early";
+      w.timeNote = m.started ? "meet paused" : "not started";
     }
   } else if (m.awaiting) {
     w.detail = "Awaiting result: Ev " + m.awaiting.no + " " + m.awaiting.name;
@@ -596,11 +622,18 @@ function smallWidget(m) {
   nums.addSpacer(6);
   column(nums, 58, "NEXT", t.next, null, 27, c.accent, c);
   if (t.nowName) label(w, t.nowName, Font.semiboldSystemFont(11), c.text);
-  label(w, t.away + (t.timeNote === "+ break" ? " + break" : ""), Font.boldSystemFont(17), c.accent);
+  label(w, t.away + (t.timeNote === "or later" ? " + break" : ""), Font.boldSystemFont(17), c.accent);
   w.addSpacer();
   // no time to show: say why instead
-  if (t.time !== "–") bigValue(w.addStack(), t.time, 28, c.text);
-  else label(w, t.timeNote || " ", Font.boldSystemFont(15), c.text);
+  if (t.time !== "–") {
+    const row = w.addStack();
+    bigValue(row, t.time, 28, c.text);
+    if (t.timeNote === "after start") {
+      row.centerAlignContent();
+      row.addSpacer(4);
+      label(row, t.timeNote, Font.boldSystemFont(12), c.text);
+    }
+  } else label(w, t.timeNote || " ", Font.boldSystemFont(15), c.text);
   w.addSpacer();
   label(w, m.rider.split(" ")[0] + " · " + (m.stale ? "offline " : "") + clock(m.updated), Font.systemFont(10), c.dim);
   return w;
@@ -616,7 +649,7 @@ function lockWidget(m, family) {
     x.minimumScaleFactor = 0.5;
     return x;
   };
-  const time = t.time !== "–" ? t.time : t.timeNote;
+  const time = t.time === "–" ? t.timeNote : t.time + (t.timeNote === "after start" ? " after start" : "");
   const state = { "ON NOW": "Now", "PAUSED AT": "Paused", "ON BREAK": "Break, then", "FIRST UP": "First", MEET: "Meet" }[t.nowLabel];
   if (family === "accessoryInline") {
     add([state + " " + t.now, m.next ? "Next " + t.next : t.away, time].filter(Boolean).join(" · "), Font.systemFont(12));
@@ -626,7 +659,7 @@ function lockWidget(m, family) {
     add(m.next ? "to go" : t.away, Font.semiboldSystemFont(10)).centerAlignText();
   } else {
     add([state, t.now, t.nowName].filter(Boolean).join(" "), Font.semiboldSystemFont(14));
-    add(m.next ? "Next " + t.next + " · " + t.away + (t.timeNote === "+ break" ? " + break" : "") : "Next: " + t.away, Font.boldSystemFont(14));
+    add(m.next ? "Next " + t.next + " · " + t.away + (t.timeNote === "or later" ? " + break" : "") : "Next: " + t.away, Font.boldSystemFont(14));
     add(time || t.detail, Font.boldSystemFont(16));
   }
   return w;
