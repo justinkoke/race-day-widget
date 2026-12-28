@@ -1,5 +1,8 @@
-// Dev tool: runs RaceDay.js outside Scriptable and writes an HTML preview.
-//   node tools/preview.js "Rider One, Rider Two" [race] [--dir snapshotDir] [--out file.html]
+// Dev tool: runs a widget script outside Scriptable and writes an HTML preview.
+//   node tools/preview.js "Rider One, Rider Two" [race]
+//     --script RaceNow   preview RaceNow.js instead of RaceDay.js
+//     --demo N           use the made-up meet from test/site.js with its first N races run
+//                        (riders: Ava Stone, Ben Okoro, Cleo Marsh, Dev Patel, Finn Adams, Zoe Hartmann) [--dir snapshotDir] [--out file.html]
 // With --dir, URLs are read from files saved under that folder
 // (https://6-v.org/archive/a/b/x.json -> <dir>/archive/a/b/x.json, home page -> <dir>/index.html).
 const fs = require("fs");
@@ -11,6 +14,8 @@ const opt = (name) => {
   return i < 0 ? null : argv.splice(i, 2)[1];
 };
 const dir = opt("--dir");
+const script = opt("--script") || "RaceDay";
+const demo = opt("--demo");
 const out = opt("--out") || "preview.html";
 const nowArg = opt("--now");
 const now = nowArg ? Date.parse(nowArg) : Date.now();
@@ -52,7 +57,16 @@ function html(n, parentDir) {
 }
 
 const mem = {};
+let demoSite = null;
+if (demo != null) {
+  demoSite = require("../test/site").createSite();
+  demoSite.meets[0].events.slice(0, parseInt(demo, 10)).forEach((e, i, done) => {
+    demoSite.finish("Alpha", e.id);
+    e.serial = Math.floor(Date.now() / 1000) - 60 - (done.length - 1 - i) * 240; // one every 4 min, the last a minute ago
+  });
+}
 const read = async (url) => {
+  if (demoSite) return demoSite.get(url);
   if (dir) {
     const p = new URL(url).pathname;
     return fs.readFileSync(path.join(dir, p.endsWith("/") ? p + "index.html" : p), "utf8");
@@ -70,11 +84,12 @@ const io = {
 };
 
 (async () => {
-  const { core, buildWidget } = await runScript();
-  const model = await core.loadModel({ meet, riders }, io, now);
+  const { core, buildWidget } = await runScript({}, script + ".js");
+  const loadAll = core.loadAll || core.loadModel; // RaceNow.js / RaceDay.js
+  const model = await loadAll({ meet, riders }, io, now);
   const first = requests;
   requests = 0;
-  await core.loadModel({ meet, riders }, io, now + 60000);
+  await loadAll({ meet, riders }, io, now + 1000);
   if (process.env.DUMP) console.log(JSON.stringify(model, null, 1));
   console.log("requests: first run", first, "/ next refresh", requests);
   const sizes = { medium: [338, 158], small: [158, 158], large: [338, 354], accessoryRectangular: [160, 66] };

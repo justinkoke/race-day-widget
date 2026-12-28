@@ -43,7 +43,7 @@ class Stack {
   addStack() { const s = new Stack(); this.kids.push(s); return s; }
   addText(text) {
     must(typeof text === "string", "addText needs a string, got " + (text === null ? "null" : typeof text));
-    const t = { text };
+    const t = { text, centerAlignText() {}, leftAlignText() {}, rightAlignText() {} };
     this.kids.push(t);
     return t;
   }
@@ -88,14 +88,13 @@ const GLOBALS = [
   "Safari", "App", "Color", "Size", "Font", "SFSymbol", "ListWidget",
 ];
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const SOURCE = path.join(__dirname, "..", "RaceDay.js");
 
-// Runs RaceDay.js once with the given globals. Without env.Script the script only
+// Runs a widget script (RaceDay.js unless named) once with the given globals. Without env.Script the script only
 // exports its functions (resolved value); with it, the script runs as it would on the phone.
-async function runScript(env = {}) {
+async function runScript(env = {}, file = "RaceDay.js") {
   const mod = { exports: {} };
   const all = Object.assign({}, drawing, env, { module: mod });
-  await new AsyncFunction(...GLOBALS, fs.readFileSync(SOURCE, "utf8"))(...GLOBALS.map((g) => all[g]));
+  await new AsyncFunction(...GLOBALS, fs.readFileSync(path.join(__dirname, "..", file), "utf8"))(...GLOBALS.map((g) => all[g]));
   return mod.exports;
 }
 

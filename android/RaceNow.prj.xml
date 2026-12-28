@@ -1,0 +1,4011 @@
+<TaskerData sr="" dvi="1" tv="6.6.20">
+	<Profile sr="prof903" ve="2">
+		<cdate>1798416000000</cdate>
+		<edate>1798416000000</edate>
+		<id>903</id>
+		<mid0>902</mid0>
+		<nme>Race Now every 5 min</nme>
+		<Time sr="con0">
+			<fh>0</fh>
+			<fm>0</fm>
+			<rep>2</rep>
+			<repval>5</repval>
+			<th>23</th>
+			<tm>59</tm>
+		</Time>
+	</Profile>
+	<Project sr="proj0" ve="2">
+		<cdate>1798416000000</cdate>
+		<name>Race Now</name>
+		<pids>903</pids>
+		<tids>900,901,902</tids>
+	</Project>
+	<Task sr="task900">
+		<cdate>1798416000000</cdate>
+		<edate>1798416000000</edate>
+		<id>900</id>
+		<nme>Race Now</nme>
+		<pri>6</pri>
+		<Action sr="act0" ve="7">
+			<code>129</code>
+			<Str sr="arg0" ve="3">(async function () {
+// Race Now for Android (Tasker). Based on Race Day by justinkoke:
+// https://github.com/justinkoke/race-day-widget
+const SITE = "https://6-v.org";
+const FULL_SCAN_MS = 30 * 60 * 1000; // re-read every event this often
+const MEETS_MS = 3 * 60 * 60 * 1000; // re-read the race list this often
+const PAUSED_MS = 45 * 60 * 1000; // no result for this long = meet is paused
+const STOPPED_MS = 3 * 60 * 60 * 1000; // no result for this long = finished for the day
+const BATCH = 8; // parallel requests
+const LOOKAHEAD = 8; // events past the last result to check for new results
+
+// ---------------------------------------------------------------------------
+// Data: parsing and model (no Scriptable APIs in this section)
+// ---------------------------------------------------------------------------
+
+const clean = (s) =&gt;
+  s == null
+    ? ""
+    : String(s)
+        .replace(/[\u00a0\u2000-\u200a\u3000]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+const norm = (s) =&gt;
+  clean(s)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+function hash(s) {
+  let h = 5381;
+  for (let i = 0; i &lt; s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) &gt;&gt;&gt; 0;
+  return h.toString(36);
+}
+function splitName(raw) {
+  const s = clean(raw);
+  const m = s.match(/^(.*?)\s*\(([^()]*)\)$/);
+  return m ? { name: m[1], club: m[2] } : { name: s, club: "" };
+}
+
+// "Ava STONE" -&gt; "Ava Stone"
+function niceName(name) {
+  return name
+    .split(" ")
+    .map((w) =&gt;
+      w.length &gt; 1 &amp;&amp; w === w.toUpperCase()
+        ? w.toLowerCase().replace(/(^|[-'])(\p{L})/gu, (_, a, b) =&gt; a + b.toUpperCase())
+        : w
+    )
+    .join(" ");
+}
+
+function matchRider(rowName, query) {
+  const a = norm(rowName);
+  const q = norm(query);
+  if (!q) return false;
+  if (a === q) return true;
+  const have = a.split(" ");
+  return q.split(" ").every((t) =&gt; have.includes(t));
+}
+const CAT_RE =
+  /^((?:[MWU]\d{1,2}|Men|Women|Boys|Girls)(?:\s+Under\s+\d+)?(?:\s+[A-E]\s+Grade)?)\s+(.+)$/i;
+
+// Program lines that hold up racing for an unknown time
+const BREAK_RE = /break|lunch|dinner|presentation|program|warm-?\s?up/i;
+
+const MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+
+function parseDate(dateStr) {
+  const m = clean(dateStr).match(/(\d{1,2})\s+([A-Za-z]{3})[a-z]*\s+(\d{4})/);
+  if (!m) return null;
+  const mon = MONTHS.indexOf(m[2].toLowerCase());
+  if (mon &lt; 0) return null;
+  return new Date(parseInt(m[3], 10), mon, parseInt(m[1], 10)).getTime();
+}
+
+// Race links on the 6-v.org home page
+function parseMeetLinks(html) {
+  const out = [];
+  const re = /&lt;a href="(\/archive\/[^"]+\/)"[^&gt;]*&gt;([^&lt;]+)&lt;\/a&gt;/g;
+  let m;
+  while ((m = re.exec(html))) out.push({ title: clean(m[2]), base: SITE + m[1] });
+  return out;
+}
+
+// Usual seconds from one result to the next for a race listed as "8 Laps" or "600m".
+// Fitted to the result times of the December 2026 Shepparton carnival.
+function usualSecs(length) {
+  const m = clean(length).match(/^([\d.]+)\s*(laps?|m)\b/i);
+  const laps = !m ? 5 : /^m/i.test(m[2]) ? parseFloat(m[1]) / 400 : parseFloat(m[1]);
+  return 150 + 25 * Math.min(laps, 60);
+}
+
+function parseIndex(json, base) {
+  const rep = json.report || {};
+  const str = rep.strings || {};
+  const sec = Object.values(json.sections || {}).find((s) =&gt; s.type === "eventindex");
+  if (!sec) throw new Error("No event index");
+  const events = [];
+  let brk = false; // a break is listed between this event and the one before
+  for (const l of sec.lines || []) {
+    if (!Array.isArray(l)) continue;
+    if (!l[4]) {
+      if (events.length &amp;&amp; BREAK_RE.test(clean(l[2]))) brk = true;
+      continue;
+    }
+    events.push({ pos: events.length, no: clean(l[0]), name: clean(l[2]), id: l[4], brk, secs: usualSecs(l[3]) });
+    brk = false;
+  }
+  return {
+    base,
+    short: clean(rep.shortname) || clean(str.title),
+    title: clean(str.title),
+    dateMs: parseDate(str.datestr),
+    status: clean(rep.reportstatus) || (rep.provisional ? "provisional" : "final"),
+    events,
+  };
+}
+
+function parseEvent(json) {
+  const rows = [];
+  let done = false;
+  let blank = false;
+  for (const sec of Object.values(json.sections || {})) {
+    for (const l of sec.lines || []) {
+      if (!Array.isArray(l)) continue;
+      if (!clean(l[2])) {
+        blank = true; // start list not drawn yet
+        continue;
+      }
+      const rank = clean(l[0]);
+      if (rank) done = true;
+      rows.push(
+        Object.assign(splitName(l[2]), { rank, no: clean(l[1]), info: clean(l[3]), time: clean(l[4]) })
+      );
+    }
+    if (/\bResult$/i.test(clean(sec.subheading))) done = true;
+  }
+  if (!rows.length) blank = true;
+  return { done, blank, serial: parseFloat((json.report || {}).serialno) || 0, rows };
+}
+
+// How fast today is going against the usual times: 1 = as usual, 1.2 = 20% slower.
+// done: [{ s: result time, secs, brk }] in program order. Uses the latest 12 results,
+// leaves out breaks, and starts from "as usual" so it works from the first result.
+function pace(done) {
+  const START = 4 * 275; // counts as about four races run at the usual pace
+  let took = START;
+  let usual = START;
+  let open = false; // the last gap was counted, so results posted with it belong to it
+  for (let i = Math.max(1, done.length - 12); i &lt; done.length; i++) {
+    const g = done[i].s - done[i - 1].s;
+    if (g &gt;= 0 &amp;&amp; g &lt;= 20) {
+      if (open) usual += done[i].secs;
+      continue;
+    }
+    open = g &gt; 20 &amp;&amp; g &lt; 15 * 60 &amp;&amp; !done[i].brk;
+    if (open) {
+      took += g;
+      usual += done[i].secs;
+    }
+  }
+  return Math.min(2, Math.max(0.6, took / usual));
+}
+
+// events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
+function buildModel(index, events, riderQuery, now) {
+  const at = (e) =&gt; events[e.id] || {};
+  let lastDone = -1;
+  const done = [];
+  for (const e of index.events) {
+    if (!at(e).d) continue;
+    lastDone = e.pos;
+    done.push({ s: at(e).s, secs: e.secs, brk: e.brk });
+  }
+  // The meet is up to the first event after the last one with a result.
+  // Earlier events without a result were skipped, or are waiting on the judges.
+  const current = index.events[lastDone + 1] || null;
+  const lastAt = Math.max(0, ...done.map((x) =&gt; x.s || 0)) * 1000;
+  const started = lastDone &gt;= 0;
+  const running = started &amp;&amp; !!current &amp;&amp; now - lastAt &lt; PAUSED_MS;
+
+  const mine = index.events.filter((e) =&gt; at(e).r);
+  const next = mine.find((e) =&gt; e.pos &gt; lastDone) || null;
+  const awaiting = mine.filter((e) =&gt; e.pos &lt; lastDone &amp;&amp; !at(e).d).pop() || null;
+  const cats = mine.map((e) =&gt; (e.name.match(CAT_RE) || [])[1]).filter(Boolean);
+  const undrawn = index.events.some(
+    (e) =&gt; e.pos &gt; lastDone &amp;&amp; at(e).b &amp;&amp; cats.some((c) =&gt; e.name.toLowerCase().startsWith(c.toLowerCase() + " "))
+  );
+
+  const brief = (e) =&gt; e &amp;&amp; { no: e.no, name: e.name };
+  const model = {
+    meet: { short: index.short, base: index.base, dateMs: index.dateMs },
+    query: riderQuery,
+    updated: now,
+    rider: mine.length ? niceName(at(mine[0]).r.name) : null,
+    started,
+    running,
+    finished: !current,
+    current: brief(current),
+    next: brief(next),
+    awaiting: brief(awaiting),
+    undrawn,
+    // breaks: straight after the last result, and anywhere before the rider's race
+    breakNow: started &amp;&amp; !!current &amp;&amp; current.brk,
+    breakAhead: started &amp;&amp; !!next &amp;&amp; index.events.some((e) =&gt; e.brk &amp;&amp; e.pos &gt; lastDone &amp;&amp; e.pos &lt;= next.pos),
+    ahead: next ? next.pos - lastDone - 1 : null,
+    eta: null, // clock time
+    afterStart: null, // before racing starts: time from the first race, in ms
+  };
+
+  if (next &amp;&amp; model.ahead &gt; 0) {
+    const p = pace(done) * 1000;
+    const before = index.events.slice(lastDone + 1, next.pos).map((e) =&gt; e.secs * p);
+    const all = before.reduce((x, y) =&gt; x + y, 0);
+    if (!started) model.afterStart = all;
+    // If the race on now is overdue, the ones after it still need their time
+    else if (running) model.eta = Math.max(lastAt + all, now + all - before[0]);
+    // Long gap: the best guess is as if racing resumes now. Not overnight.
+    else if (now - lastAt &lt; STOPPED_MS) model.eta = now + all;
+  }
+  return model;
+}
+
+async function pool(items, size, fn) {
+  let i = 0;
+  const run = async () =&gt; {
+    while (i &lt; items.length) await fn(items[i++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, run));
+}
+
+// io: { json(url), text(url), load(name), save(name, obj) }
+async function getMeets(io, now, force) {
+  const cached = await io.load("meets");
+  if (!force &amp;&amp; cached &amp;&amp; now - cached.at &lt; MEETS_MS) return cached.list;
+  try {
+    const links = parseMeetLinks(await io.text(SITE + "/"));
+    const list = [];
+    await pool(links, BATCH, async (l) =&gt; {
+      try {
+        const idx = parseIndex(await io.json(l.base + "index.json"), l.base);
+        list.push({ title: l.title, base: l.base, short: idx.short, dateMs: idx.dateMs });
+      } catch (e) {
+        // not a carnival with an event index (e.g. a road race): skip
+      }
+    });
+    list.sort((a, b) =&gt; links.findIndex((l) =&gt; l.base === a.base) - links.findIndex((l) =&gt; l.base === b.base));
+    await io.save("meets", { at: now, list });
+    return list;
+  } catch (e) {
+    if (cached) return cached.list;
+    throw e;
+  }
+}
+
+function meetBase(s) {
+  s = clean(s);
+  if (/^https?:\/\//i.test(s)) return s.replace(/index\.html$/, "").replace(/\/?$/, "/");
+  if (/^\/archive\//.test(s)) return SITE + s.replace(/\/?$/, "/");
+  if (/^\d{4}\//.test(s)) return SITE + "/archive/" + s.replace(/\/?$/, "/");
+  return null;
+}
+
+function pickAuto(list, now) {
+  const d = new Date(now);
+  const today = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const dated = list.filter((m) =&gt; m.dateMs != null);
+  const on = dated.find((m) =&gt; m.dateMs === today);
+  if (on) return on;
+  const future = dated.filter((m) =&gt; m.dateMs &gt; today).sort((a, b) =&gt; a.dateMs - b.dateMs);
+  if (future.length) return future[0];
+  const past = dated.sort((a, b) =&gt; b.dateMs - a.dateMs);
+  return past[0] || list[0] || null;
+}
+
+async function resolveMeet(meet, io, now) {
+  const direct = meetBase(meet || "");
+  if (direct) return direct;
+  const list = await getMeets(io, now);
+  const q = norm(meet || "auto");
+  if (q &amp;&amp; q !== "auto") {
+    const hit = list.find(
+      (m) =&gt; norm(m.title).includes(q) || norm(m.short).includes(q) || m.base.toLowerCase().includes("/" + q + "/")
+    );
+    if (hit) return hit.base;
+    throw new Error('Race "' + meet + '" not found');
+  }
+  const pick = pickAuto(list, now);
+  if (!pick) throw new Error("No races found");
+  return pick.base;
+}
+
+// Stored files can be damaged or from another version: use them only if they fit
+const isObj = (o) =&gt; !!o &amp;&amp; typeof o === "object" &amp;&amp; !Array.isArray(o);
+
+const validRow = (r) =&gt; r === null || (isObj(r) &amp;&amp; typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =&gt;
+  isObj(c) &amp;&amp;
+  typeof c.fullAt === "number" &amp;&amp;
+  isObj(c.events) &amp;&amp;
+  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; Array.isArray(ce.r) &amp;&amp; ce.r.length === count &amp;&amp; ce.r.every(validRow));
+
+// one rider's summary
+const validModel = (m) =&gt;
+  isObj(m) &amp;&amp;
+  isObj(m.meet) &amp;&amp;
+  typeof m.query === "string" &amp;&amp;
+  typeof m.updated === "number" &amp;&amp;
+  typeof m.breakNow === "boolean" &amp;&amp;
+  (m.finished === true || isObj(m.current)) &amp;&amp;
+  (m.next === null || (isObj(m.next) &amp;&amp; typeof m.ahead === "number"));
+
+// every followed rider's summary
+const validAll = (t, count) =&gt;
+  isObj(t) &amp;&amp; isObj(t.meet) &amp;&amp; typeof t.updated === "number" &amp;&amp; Array.isArray(t.models) &amp;&amp; t.models.length === count &amp;&amp; t.models.every(validModel);
+
+const splitRiders = (str) =&gt; clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
+function readConfig(raw) {
+  const o = isObj(raw) ? raw : {};
+  const str = (v) =&gt; (typeof v === "string" ? clean(v) : "");
+  const meet = str(o.meet) || "auto";
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r &amp;&amp; !riders.some((x) =&gt; norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
+}
+
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
+  let cache = await io.load(key);
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
+  const index = parseIndex(await io.json(base + "index.json"), base);
+  const full = now - cache.fullAt &gt; FULL_SCAN_MS || !Object.keys(cache.events).length;
+  const fetched = {};
+  let failed = 0;
+
+  // Each new result moves the window along, so repeat until nothing is left
+  for (;;) {
+    let lastDone = -1;
+    for (const e of index.events) {
+      const ce = cache.events[e.id];
+      if (ce &amp;&amp; ce.d) lastDone = e.pos;
+    }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() =&gt; -1);
+    for (const e of index.events) {
+      const ce = cache.events[e.id];
+      if (!ce || ce.d || e.pos &lt;= lastDone) continue;
+      ce.r.forEach((row, k) =&gt; {
+        if (row &amp;&amp; nexts[k] &lt; 0) nexts[k] = e.pos;
+      });
+    }
+    const nextPos = Math.max(-1, ...nexts);
+    const todo = index.events.filter((e) =&gt; {
+      if (fetched[e.id]) return false;
+      const ce = cache.events[e.id];
+      if (!ce || full) return true;
+      if (ce.d) return false;
+      return ce.r.some(Boolean) || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
+    });
+    if (!todo.length) break;
+    await pool(todo, BATCH, async (e) =&gt; {
+      fetched[e.id] = true;
+      try {
+        const pe = parseEvent(await io.json(base + e.id + ".json"));
+        const rows = riders.map((q) =&gt; {
+          const row = pe.rows.find((r) =&gt; matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
+        // Keep the time a result first appeared: the site re-stamps old results
+        const was = cache.events[e.id];
+        const at = was &amp;&amp; was.d &amp;&amp; was.s ? was.s : pe.serial;
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
+      } catch (err) {
+        failed++;
+      }
+    });
+  }
+  // Nothing at all came back: treat as offline, not as fresh data
+  if (failed &amp;&amp; failed === Object.keys(fetched).length) throw new Error("Results could not be read");
+
+  const ids = {};
+  index.events.forEach((e) =&gt; (ids[e.id] = true));
+  for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
+  if (full &amp;&amp; !failed) cache.fullAt = now;
+  await io.save(key, cache);
+
+  const models = riders.map((q, k) =&gt; {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
+}
+
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
+  try {
+    const base = await resolveMeet(cfg.meet, io, now);
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
+  } catch (e) {
+    const old = await io.load(key);
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) =&gt; (m.stale = true));
+    return old;
+  }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
+}
+
+// All riders at a meet, for the picker
+async function listRiders(base, io) {
+  const index = parseIndex(await io.json(base + "index.json"), base);
+  const riders = {};
+  await pool(index.events, BATCH, async (e) =&gt; {
+    try {
+      const pe = parseEvent(await io.json(base + e.id + ".json"));
+      const m = e.name.match(CAT_RE);
+      for (const r of pe.rows) {
+        const k = norm(r.name);
+        if (!riders[k]) riders[k] = { name: niceName(r.name), no: r.no, club: r.club, cat: "" };
+        if (m &amp;&amp; !riders[k].cat) riders[k].cat = m[1];
+      }
+    } catch (err) {}
+  });
+  return Object.values(riders).sort((a, b) =&gt; a.name.localeCompare(b.name));
+}
+
+function parseParam(param, saved) {
+  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", riders: ((saved &amp;&amp; saved.riders) || []).slice() };
+  const p = clean(param);
+  if (!p) return cfg;
+  const i = p.lastIndexOf("|");
+  if (i &gt;= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
+  return cfg;
+}
+
+const clock = (ms) =&gt; {
+  const d = new Date(ms);
+  const h = d.getHours();
+  return (h % 12 || 12) + ":" + String(d.getMinutes()).padStart(2, "0") + (h &lt; 12 ? " AM" : " PM");
+};
+
+const dayMonth = (ms) =&gt; {
+  const m = MONTHS[new Date(ms).getMonth()];
+  return new Date(ms).getDate() + " " + m[0].toUpperCase() + m.slice(1);
+};
+
+// The words on the widget, shared by every size
+function words(m) {
+  const w = {
+    nowLabel: m.finished ? "MEET" : !m.started ? "FIRST UP" : m.breakNow ? "ON BREAK" : m.running ? "ON NOW" : "PAUSED AT",
+    now: m.finished ? "Done" : m.current.no,
+    nowName: m.finished ? "" : m.current.name,
+    next: "–",
+    away: m.undrawn ? "not drawn yet" : "all done",
+    time: "–",
+    timeNote: "",
+    detail: m.undrawn ? "Later start lists still to come" : "No more races listed",
+  };
+  if (m.next) {
+    w.next = m.next.no;
+    w.detail = m.next.name;
+    if (m.ahead &gt; 0) w.away = "in " + m.ahead + (m.ahead === 1 ? " race" : " races");
+    else w.away = m.breakNow ? "after break" : m.running ? "on now" : m.started ? "up next" : "first race";
+
+    if (m.ahead === 0 &amp;&amp; m.started) {
+      w.time = m.breakNow || !m.running ? "Next" : "Now";
+    } else if (m.eta) {
+      w.time = "~" + clock(m.eta);
+      w.timeNote = m.breakAhead ? "or later" : m.running ? "" : "if resuming";
+    } else if (!m.started &amp;&amp; m.meet.dateMs &gt; m.updated) {
+      w.time = dayMonth(m.meet.dateMs);
+      w.timeNote = "race day";
+    } else if (m.afterStart) {
+      w.time = "+" + Math.round(m.afterStart / 60000) + "m";
+      w.timeNote = "after start";
+    } else {
+      w.timeNote = m.started ? "meet paused" : "not started";
+    }
+  } else if (m.awaiting) {
+    w.detail = "Awaiting result: Ev " + m.awaiting.no + " " + m.awaiting.name;
+  }
+  return w;
+}
+
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) =&gt; (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) =&gt; ({ m, i }))
+    .sort((a, b) =&gt; rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) =&gt; x.m);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tasker side: storage in global variables, network, widget layout, setup
+// ---------------------------------------------------------------------------
+
+const TASK = "Race Now";
+const SETUP = "Race Now Setup";
+const WAIT_MS = 12000; // give up on one request after this
+
+function readVar(name) {
+  const v = global(name);
+  return typeof v === "string" &amp;&amp; v &amp;&amp; v !== "%" + name ? v : "";
+}
+
+// Each kind of record keeps only its latest key, so old meets don't pile up
+const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
+
+async function load(name) {
+  try {
+    const rec = JSON.parse(readVar(slot(name)));
+    return rec.key === name ? rec.value : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function save(name, value) {
+  setGlobal(slot(name), JSON.stringify({ key: name, value }));
+}
+
+async function viaFetch(url) {
+  const stop = new AbortController();
+  const timer = setTimeout(() =&gt; stop.abort(), WAIT_MS);
+  try {
+    const r = await fetch(url, { cache: "no-store", signal: stop.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Android's own curl. Requests made together share one connection.
+const MARK = "##race-now##";
+let queue = [];
+
+function flushQueue() {
+  const jobs = queue;
+  queue = [];
+  const urls = jobs.map((j) =&gt; "'" + j.url.replace(/'/g, "") + "'").join(" ");
+  const out = shell("curl -s --max-time 12 -w '" + MARK + "' " + urls, false, 30);
+  const parts = typeof out === "string" ? out.split(MARK) : [];
+  jobs.forEach((j, i) =&gt; (parts[i] &amp;&amp; parts[i].trim() ? j.ok(parts[i]) : j.fail(new Error("No connection"))));
+}
+
+function viaShell(url) {
+  return new Promise((ok, fail) =&gt; {
+    if (!queue.length) setTimeout(flushQueue, 0);
+    queue.push({ url, ok, fail });
+  });
+}
+
+// Use fetch. If it is refused but curl gets through, remember to use curl.
+let route = { shell: viaShell, fetch: viaFetch }[readVar("RNRoute")] || null;
+let choosing = null;
+
+async function chooseRoute() {
+  try {
+    await viaFetch(SITE + "/");
+    setGlobal("RNRoute", "fetch");
+    return viaFetch;
+  } catch (e) {
+    await viaShell(SITE + "/"); // throws when there is no connection at all
+    setGlobal("RNRoute", "shell");
+    return viaShell;
+  }
+}
+
+async function text(url) {
+  if (!route) route = await (choosing = choosing || chooseRoute());
+  return route(url);
+}
+
+const io = { load, save, text, json: async (url) =&gt; JSON.parse(await text(url)) };
+
+const settings = () =&gt; ({ meet: readVar("RNRace") || "auto", rider: clean(readVar("RNRider")) });
+
+// ----- widget layout -----
+
+const COL = { bg: "#0B0B0C", text: "#FFFFFF", dim: "#A8A8AE", accent: "#DFF24A" };
+const scale = Math.min(2, Math.max(0.5, parseFloat(readVar("RNScale")) || 1));
+
+const txt = (str, size, color, bold) =&gt; ({
+  type: "Text", text: String(str), textSize: Math.round(size * scale), color, bold: bold !== false, maxLines: 1,
+});
+const gap = (n) =&gt; (n ? { type: "Spacer", width: Math.round(n * scale) } : { type: "Spacer", isWeighted: true });
+
+function frame(children, task) {
+  return JSON.stringify({
+    type: "Column", fillMaxSize: true, useMaterialYouColors: false, backgroundColor: COL.bg, cornerRadius: 20,
+    paddingStart: 14, paddingEnd: 12, paddingTop: 9, paddingBottom: 9,
+    horizontalAlignment: "Start", verticalAlignment: "Center", task, children,
+  });
+}
+
+const message = (title, body, task) =&gt;
+  frame([txt(title, 16, COL.accent), Object.assign(txt(body, 13, COL.text, false), { maxLines: 4 })], task || SETUP);
+
+// Android widgets don't shrink text to fit, so pick the size from the length
+const fit = (str, sizes) =&gt; sizes[Math.min(sizes.length - 1, Math.max(0, String(str).length - 3))];
+
+function col(width, head, value, note, size, color) {
+  const [, main, ampm] = String(value).match(/^(.*?)(?: ([AP]M))?$/);
+  const big = [txt(main, size, color)];
+  if (ampm) big.push(gap(3), txt(ampm, 13, color));
+  const c = {
+    type: "Column", horizontalAlignment: "Start",
+    children: [
+      txt(head, 10, COL.dim),
+      { type: "Row", verticalAlignment: "Center", height: Math.round(40 * scale), children: big },
+      txt(note || " ", 14, color),
+    ],
+  };
+  if (width) c.width = Math.round(width * scale);
+  else c.isWeighted = true;
+  return c;
+}
+
+function layout(m) {
+  if (!m.rider) return message("Race Now", 'No rider matching "' + m.query + '" at ' + m.meet.short + " yet. Tap to choose a rider.");
+  const t = words(m);
+  const same = m.next &amp;&amp; m.ahead === 0;
+  const rows = [
+    {
+      type: "Row", fillMaxWidth: true, verticalAlignment: "Center",
+      children: [
+        Object.assign(txt(m.rider, 14, COL.text), { task: SETUP }), // tap the name to change rider
+        gap(),
+        txt((m.stale ? "Offline, as of " : "Updated ") + clock(m.updated), 10, m.stale ? COL.accent : COL.dim, false),
+      ],
+    },
+    gap(),
+    {
+      type: "Row", fillMaxWidth: true, verticalAlignment: "Top",
+      children: [
+        col(66, t.nowLabel, t.now, "", fit(t.now, [30, 24]), COL.text),
+        col(90, "NEXT RACE", t.next, t.away, fit(t.next, [30, 26]), COL.accent),
+        col(0, "EST. TIME", t.time, t.timeNote, t.time.length &gt; 8 ? 22 : 28, COL.text),
+      ],
+    },
+    gap(),
+  ];
+  if (t.nowName &amp;&amp; !same) rows.push(txt(t.now + "  " + t.nowName, 12, COL.text));
+  rows.push(txt(m.next ? t.next + "  " + t.detail : t.detail, 12, m.next ? COL.accent : COL.dim));
+  return frame(rows, TASK);
+}
+
+// Minutes until the timer should ask the site for new data
+function wait(m) {
+  if (m.running &amp;&amp; (m.next || m.undrawn)) return 5;
+  if (!m.started &amp;&amp; m.meet.dateMs &gt; m.updated) return 60;
+  return m.next || m.undrawn ? 15 : 60;
+}
+
+// ----- the tasks -----
+
+// Tasker stops a script after 50 seconds, so give up just before that and say why
+const inTime = (job) =&gt;
+  Promise.race([job, new Promise((_, no) =&gt; setTimeout(() =&gt; no(new Error("The connection is too slow")), 44000))]);
+
+const later = (msg) =&gt; "(" + msg + ")"; // a list entry that isn't a real choice
+const list = (names) =&gt; names.map((n) =&gt; n.replace(/,/g, " ")).join(",");
+
+const steps = {
+  // draw the widget. forced: a tap. Otherwise the timer, which only fetches when due.
+  async draw(forced) {
+    const cfg = settings();
+    if (!cfg.rider) return setLocal("rnlayout", message("Race Now", "Tap to choose a race and rider."));
+    const key = "model-" + hash(norm(cfg.meet) + "|" + norm(cfg.rider));
+    const now = Date.now();
+    let m = null;
+    if (!forced &amp;&amp; now &lt; (parseFloat(readVar("RNDue")) || 0)) {
+      m = await load(key);
+      if (!validModel(m)) m = null;
+    }
+    if (!m) {
+      try {
+        m = await inTime(loadModel(cfg, io, now));
+        setGlobal("RNDue", String(now + (m.stale ? 0 : wait(m) * 60000 - 60000)));
+      } catch (e) {
+        m = await load(key);
+        if (!validModel(m)) {
+          const why = "Could not load results: " + String(e.message || e) + ". Tap to try again.";
+          return setLocal("rnlayout", message("Race Now", why, TASK));
+        }
+        m.stale = true;
+      }
+    }
+    setLocal("rnlayout", layout(m));
+  },
+
+  async races() {
+    let names = ["Auto"];
+    try {
+      names = names.concat((await getMeets(io, Date.now(), true)).map((m) =&gt; m.title));
+    } catch (e) {
+      names = [later("No connection. Try again later")];
+    }
+    setLocal("rnraces", list(names));
+  },
+
+  async riders(picked) {
+    let names;
+    try {
+      const meets = await getMeets(io, Date.now());
+      const hit = meets.find((m) =&gt; list([m.title]) === picked);
+      if (picked !== "Auto" &amp;&amp; !hit) names = [later("No race chosen")];
+      else {
+        const meet = hit ? hit.base : "auto";
+        names = (await inTime(listRiders(await resolveMeet(meet, io, Date.now()), io))).map((r) =&gt; r.name);
+        if (!names.length) names = [later("Start lists are not published yet")];
+        else setLocal("rnrace", meet);
+      }
+    } catch (e) {
+      names = [later("Could not load riders. Try again later")];
+    }
+    setLocal("rnriders", list(names));
+  },
+
+  // Nothing is saved until a real rider is picked
+  // (after a cancel, Tasker still holds the choice from the race list)
+  async store(picked, race, riders) {
+    if (!picked || picked[0] === "(" || !race || !riders.split(",").includes(picked)) return;
+    setGlobal("RNRace", race);
+    setGlobal("RNRider", picked);
+    setGlobal("RNDue", "0");
+    flash("Race Now: following " + picked);
+  },
+};
+
+  try {
+    await steps.draw(true);
+  } catch (e) {
+    flash("Race Now: " + String(e.message || e));
+  }
+})().then(function () { exit(); }, function () { exit(); });</Str>
+			<Str sr="arg1" ve="3"/>
+			<Int sr="arg2" val="0"/>
+			<Int sr="arg3" val="50"/>
+		</Action>
+		<Action sr="act1" ve="7">
+			<code>461</code>
+			<se>false</se>
+			<Bundle sr="arg0">
+				<Vals sr="val">
+					<net.dinglisch.android.tasker.RELEVANT_VARIABLES>&lt;StringArray sr=""/&gt;</net.dinglisch.android.tasker.RELEVANT_VARIABLES>
+					<net.dinglisch.android.tasker.RELEVANT_VARIABLES-type>[Ljava.lang.String;</net.dinglisch.android.tasker.RELEVANT_VARIABLES-type>
+				</Vals>
+			</Bundle>
+			<Str sr="arg1" ve="3">Race Now</Str>
+			<Str sr="arg2" ve="3">Custom</Str>
+			<Str sr="arg3" ve="3"/>
+			<Str sr="arg4" ve="3"/>
+			<Str sr="arg5" ve="3"/>
+			<Str sr="arg6" ve="3"/>
+			<Str sr="arg7" ve="3"/>
+			<Str sr="arg8" ve="3"/>
+			<Str sr="arg9" ve="3"/>
+			<Str sr="arg10" ve="3"/>
+			<Str sr="arg11" ve="3"/>
+			<Str sr="arg12" ve="3"/>
+			<Str sr="arg13" ve="3">%rnlayout</Str>
+			<Int sr="arg14" val="0"/>
+			<Str sr="arg15" ve="3"/>
+			<Int sr="arg16" val="1"/>
+		</Action>
+	</Task>
+	<Task sr="task901">
+		<cdate>1798416000000</cdate>
+		<edate>1798416000000</edate>
+		<id>901</id>
+		<nme>Race Now Setup</nme>
+		<pri>6</pri>
+		<Action sr="act0" ve="7">
+			<code>129</code>
+			<Str sr="arg0" ve="3">(async function () {
+// Race Now for Android (Tasker). Based on Race Day by justinkoke:
+// https://github.com/justinkoke/race-day-widget
+const SITE = "https://6-v.org";
+const FULL_SCAN_MS = 30 * 60 * 1000; // re-read every event this often
+const MEETS_MS = 3 * 60 * 60 * 1000; // re-read the race list this often
+const PAUSED_MS = 45 * 60 * 1000; // no result for this long = meet is paused
+const STOPPED_MS = 3 * 60 * 60 * 1000; // no result for this long = finished for the day
+const BATCH = 8; // parallel requests
+const LOOKAHEAD = 8; // events past the last result to check for new results
+
+// ---------------------------------------------------------------------------
+// Data: parsing and model (no Scriptable APIs in this section)
+// ---------------------------------------------------------------------------
+
+const clean = (s) =&gt;
+  s == null
+    ? ""
+    : String(s)
+        .replace(/[\u00a0\u2000-\u200a\u3000]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+const norm = (s) =&gt;
+  clean(s)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+function hash(s) {
+  let h = 5381;
+  for (let i = 0; i &lt; s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) &gt;&gt;&gt; 0;
+  return h.toString(36);
+}
+function splitName(raw) {
+  const s = clean(raw);
+  const m = s.match(/^(.*?)\s*\(([^()]*)\)$/);
+  return m ? { name: m[1], club: m[2] } : { name: s, club: "" };
+}
+
+// "Ava STONE" -&gt; "Ava Stone"
+function niceName(name) {
+  return name
+    .split(" ")
+    .map((w) =&gt;
+      w.length &gt; 1 &amp;&amp; w === w.toUpperCase()
+        ? w.toLowerCase().replace(/(^|[-'])(\p{L})/gu, (_, a, b) =&gt; a + b.toUpperCase())
+        : w
+    )
+    .join(" ");
+}
+
+function matchRider(rowName, query) {
+  const a = norm(rowName);
+  const q = norm(query);
+  if (!q) return false;
+  if (a === q) return true;
+  const have = a.split(" ");
+  return q.split(" ").every((t) =&gt; have.includes(t));
+}
+const CAT_RE =
+  /^((?:[MWU]\d{1,2}|Men|Women|Boys|Girls)(?:\s+Under\s+\d+)?(?:\s+[A-E]\s+Grade)?)\s+(.+)$/i;
+
+// Program lines that hold up racing for an unknown time
+const BREAK_RE = /break|lunch|dinner|presentation|program|warm-?\s?up/i;
+
+const MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+
+function parseDate(dateStr) {
+  const m = clean(dateStr).match(/(\d{1,2})\s+([A-Za-z]{3})[a-z]*\s+(\d{4})/);
+  if (!m) return null;
+  const mon = MONTHS.indexOf(m[2].toLowerCase());
+  if (mon &lt; 0) return null;
+  return new Date(parseInt(m[3], 10), mon, parseInt(m[1], 10)).getTime();
+}
+
+// Race links on the 6-v.org home page
+function parseMeetLinks(html) {
+  const out = [];
+  const re = /&lt;a href="(\/archive\/[^"]+\/)"[^&gt;]*&gt;([^&lt;]+)&lt;\/a&gt;/g;
+  let m;
+  while ((m = re.exec(html))) out.push({ title: clean(m[2]), base: SITE + m[1] });
+  return out;
+}
+
+// Usual seconds from one result to the next for a race listed as "8 Laps" or "600m".
+// Fitted to the result times of the December 2026 Shepparton carnival.
+function usualSecs(length) {
+  const m = clean(length).match(/^([\d.]+)\s*(laps?|m)\b/i);
+  const laps = !m ? 5 : /^m/i.test(m[2]) ? parseFloat(m[1]) / 400 : parseFloat(m[1]);
+  return 150 + 25 * Math.min(laps, 60);
+}
+
+function parseIndex(json, base) {
+  const rep = json.report || {};
+  const str = rep.strings || {};
+  const sec = Object.values(json.sections || {}).find((s) =&gt; s.type === "eventindex");
+  if (!sec) throw new Error("No event index");
+  const events = [];
+  let brk = false; // a break is listed between this event and the one before
+  for (const l of sec.lines || []) {
+    if (!Array.isArray(l)) continue;
+    if (!l[4]) {
+      if (events.length &amp;&amp; BREAK_RE.test(clean(l[2]))) brk = true;
+      continue;
+    }
+    events.push({ pos: events.length, no: clean(l[0]), name: clean(l[2]), id: l[4], brk, secs: usualSecs(l[3]) });
+    brk = false;
+  }
+  return {
+    base,
+    short: clean(rep.shortname) || clean(str.title),
+    title: clean(str.title),
+    dateMs: parseDate(str.datestr),
+    status: clean(rep.reportstatus) || (rep.provisional ? "provisional" : "final"),
+    events,
+  };
+}
+
+function parseEvent(json) {
+  const rows = [];
+  let done = false;
+  let blank = false;
+  for (const sec of Object.values(json.sections || {})) {
+    for (const l of sec.lines || []) {
+      if (!Array.isArray(l)) continue;
+      if (!clean(l[2])) {
+        blank = true; // start list not drawn yet
+        continue;
+      }
+      const rank = clean(l[0]);
+      if (rank) done = true;
+      rows.push(
+        Object.assign(splitName(l[2]), { rank, no: clean(l[1]), info: clean(l[3]), time: clean(l[4]) })
+      );
+    }
+    if (/\bResult$/i.test(clean(sec.subheading))) done = true;
+  }
+  if (!rows.length) blank = true;
+  return { done, blank, serial: parseFloat((json.report || {}).serialno) || 0, rows };
+}
+
+// How fast today is going against the usual times: 1 = as usual, 1.2 = 20% slower.
+// done: [{ s: result time, secs, brk }] in program order. Uses the latest 12 results,
+// leaves out breaks, and starts from "as usual" so it works from the first result.
+function pace(done) {
+  const START = 4 * 275; // counts as about four races run at the usual pace
+  let took = START;
+  let usual = START;
+  let open = false; // the last gap was counted, so results posted with it belong to it
+  for (let i = Math.max(1, done.length - 12); i &lt; done.length; i++) {
+    const g = done[i].s - done[i - 1].s;
+    if (g &gt;= 0 &amp;&amp; g &lt;= 20) {
+      if (open) usual += done[i].secs;
+      continue;
+    }
+    open = g &gt; 20 &amp;&amp; g &lt; 15 * 60 &amp;&amp; !done[i].brk;
+    if (open) {
+      took += g;
+      usual += done[i].secs;
+    }
+  }
+  return Math.min(2, Math.max(0.6, took / usual));
+}
+
+// events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
+function buildModel(index, events, riderQuery, now) {
+  const at = (e) =&gt; events[e.id] || {};
+  let lastDone = -1;
+  const done = [];
+  for (const e of index.events) {
+    if (!at(e).d) continue;
+    lastDone = e.pos;
+    done.push({ s: at(e).s, secs: e.secs, brk: e.brk });
+  }
+  // The meet is up to the first event after the last one with a result.
+  // Earlier events without a result were skipped, or are waiting on the judges.
+  const current = index.events[lastDone + 1] || null;
+  const lastAt = Math.max(0, ...done.map((x) =&gt; x.s || 0)) * 1000;
+  const started = lastDone &gt;= 0;
+  const running = started &amp;&amp; !!current &amp;&amp; now - lastAt &lt; PAUSED_MS;
+
+  const mine = index.events.filter((e) =&gt; at(e).r);
+  const next = mine.find((e) =&gt; e.pos &gt; lastDone) || null;
+  const awaiting = mine.filter((e) =&gt; e.pos &lt; lastDone &amp;&amp; !at(e).d).pop() || null;
+  const cats = mine.map((e) =&gt; (e.name.match(CAT_RE) || [])[1]).filter(Boolean);
+  const undrawn = index.events.some(
+    (e) =&gt; e.pos &gt; lastDone &amp;&amp; at(e).b &amp;&amp; cats.some((c) =&gt; e.name.toLowerCase().startsWith(c.toLowerCase() + " "))
+  );
+
+  const brief = (e) =&gt; e &amp;&amp; { no: e.no, name: e.name };
+  const model = {
+    meet: { short: index.short, base: index.base, dateMs: index.dateMs },
+    query: riderQuery,
+    updated: now,
+    rider: mine.length ? niceName(at(mine[0]).r.name) : null,
+    started,
+    running,
+    finished: !current,
+    current: brief(current),
+    next: brief(next),
+    awaiting: brief(awaiting),
+    undrawn,
+    // breaks: straight after the last result, and anywhere before the rider's race
+    breakNow: started &amp;&amp; !!current &amp;&amp; current.brk,
+    breakAhead: started &amp;&amp; !!next &amp;&amp; index.events.some((e) =&gt; e.brk &amp;&amp; e.pos &gt; lastDone &amp;&amp; e.pos &lt;= next.pos),
+    ahead: next ? next.pos - lastDone - 1 : null,
+    eta: null, // clock time
+    afterStart: null, // before racing starts: time from the first race, in ms
+  };
+
+  if (next &amp;&amp; model.ahead &gt; 0) {
+    const p = pace(done) * 1000;
+    const before = index.events.slice(lastDone + 1, next.pos).map((e) =&gt; e.secs * p);
+    const all = before.reduce((x, y) =&gt; x + y, 0);
+    if (!started) model.afterStart = all;
+    // If the race on now is overdue, the ones after it still need their time
+    else if (running) model.eta = Math.max(lastAt + all, now + all - before[0]);
+    // Long gap: the best guess is as if racing resumes now. Not overnight.
+    else if (now - lastAt &lt; STOPPED_MS) model.eta = now + all;
+  }
+  return model;
+}
+
+async function pool(items, size, fn) {
+  let i = 0;
+  const run = async () =&gt; {
+    while (i &lt; items.length) await fn(items[i++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, run));
+}
+
+// io: { json(url), text(url), load(name), save(name, obj) }
+async function getMeets(io, now, force) {
+  const cached = await io.load("meets");
+  if (!force &amp;&amp; cached &amp;&amp; now - cached.at &lt; MEETS_MS) return cached.list;
+  try {
+    const links = parseMeetLinks(await io.text(SITE + "/"));
+    const list = [];
+    await pool(links, BATCH, async (l) =&gt; {
+      try {
+        const idx = parseIndex(await io.json(l.base + "index.json"), l.base);
+        list.push({ title: l.title, base: l.base, short: idx.short, dateMs: idx.dateMs });
+      } catch (e) {
+        // not a carnival with an event index (e.g. a road race): skip
+      }
+    });
+    list.sort((a, b) =&gt; links.findIndex((l) =&gt; l.base === a.base) - links.findIndex((l) =&gt; l.base === b.base));
+    await io.save("meets", { at: now, list });
+    return list;
+  } catch (e) {
+    if (cached) return cached.list;
+    throw e;
+  }
+}
+
+function meetBase(s) {
+  s = clean(s);
+  if (/^https?:\/\//i.test(s)) return s.replace(/index\.html$/, "").replace(/\/?$/, "/");
+  if (/^\/archive\//.test(s)) return SITE + s.replace(/\/?$/, "/");
+  if (/^\d{4}\//.test(s)) return SITE + "/archive/" + s.replace(/\/?$/, "/");
+  return null;
+}
+
+function pickAuto(list, now) {
+  const d = new Date(now);
+  const today = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const dated = list.filter((m) =&gt; m.dateMs != null);
+  const on = dated.find((m) =&gt; m.dateMs === today);
+  if (on) return on;
+  const future = dated.filter((m) =&gt; m.dateMs &gt; today).sort((a, b) =&gt; a.dateMs - b.dateMs);
+  if (future.length) return future[0];
+  const past = dated.sort((a, b) =&gt; b.dateMs - a.dateMs);
+  return past[0] || list[0] || null;
+}
+
+async function resolveMeet(meet, io, now) {
+  const direct = meetBase(meet || "");
+  if (direct) return direct;
+  const list = await getMeets(io, now);
+  const q = norm(meet || "auto");
+  if (q &amp;&amp; q !== "auto") {
+    const hit = list.find(
+      (m) =&gt; norm(m.title).includes(q) || norm(m.short).includes(q) || m.base.toLowerCase().includes("/" + q + "/")
+    );
+    if (hit) return hit.base;
+    throw new Error('Race "' + meet + '" not found');
+  }
+  const pick = pickAuto(list, now);
+  if (!pick) throw new Error("No races found");
+  return pick.base;
+}
+
+// Stored files can be damaged or from another version: use them only if they fit
+const isObj = (o) =&gt; !!o &amp;&amp; typeof o === "object" &amp;&amp; !Array.isArray(o);
+
+const validRow = (r) =&gt; r === null || (isObj(r) &amp;&amp; typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =&gt;
+  isObj(c) &amp;&amp;
+  typeof c.fullAt === "number" &amp;&amp;
+  isObj(c.events) &amp;&amp;
+  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; Array.isArray(ce.r) &amp;&amp; ce.r.length === count &amp;&amp; ce.r.every(validRow));
+
+// one rider's summary
+const validModel = (m) =&gt;
+  isObj(m) &amp;&amp;
+  isObj(m.meet) &amp;&amp;
+  typeof m.query === "string" &amp;&amp;
+  typeof m.updated === "number" &amp;&amp;
+  typeof m.breakNow === "boolean" &amp;&amp;
+  (m.finished === true || isObj(m.current)) &amp;&amp;
+  (m.next === null || (isObj(m.next) &amp;&amp; typeof m.ahead === "number"));
+
+// every followed rider's summary
+const validAll = (t, count) =&gt;
+  isObj(t) &amp;&amp; isObj(t.meet) &amp;&amp; typeof t.updated === "number" &amp;&amp; Array.isArray(t.models) &amp;&amp; t.models.length === count &amp;&amp; t.models.every(validModel);
+
+const splitRiders = (str) =&gt; clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
+function readConfig(raw) {
+  const o = isObj(raw) ? raw : {};
+  const str = (v) =&gt; (typeof v === "string" ? clean(v) : "");
+  const meet = str(o.meet) || "auto";
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r &amp;&amp; !riders.some((x) =&gt; norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
+}
+
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
+  let cache = await io.load(key);
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
+  const index = parseIndex(await io.json(base + "index.json"), base);
+  const full = now - cache.fullAt &gt; FULL_SCAN_MS || !Object.keys(cache.events).length;
+  const fetched = {};
+  let failed = 0;
+
+  // Each new result moves the window along, so repeat until nothing is left
+  for (;;) {
+    let lastDone = -1;
+    for (const e of index.events) {
+      const ce = cache.events[e.id];
+      if (ce &amp;&amp; ce.d) lastDone = e.pos;
+    }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() =&gt; -1);
+    for (const e of index.events) {
+      const ce = cache.events[e.id];
+      if (!ce || ce.d || e.pos &lt;= lastDone) continue;
+      ce.r.forEach((row, k) =&gt; {
+        if (row &amp;&amp; nexts[k] &lt; 0) nexts[k] = e.pos;
+      });
+    }
+    const nextPos = Math.max(-1, ...nexts);
+    const todo = index.events.filter((e) =&gt; {
+      if (fetched[e.id]) return false;
+      const ce = cache.events[e.id];
+      if (!ce || full) return true;
+      if (ce.d) return false;
+      return ce.r.some(Boolean) || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
+    });
+    if (!todo.length) break;
+    await pool(todo, BATCH, async (e) =&gt; {
+      fetched[e.id] = true;
+      try {
+        const pe = parseEvent(await io.json(base + e.id + ".json"));
+        const rows = riders.map((q) =&gt; {
+          const row = pe.rows.find((r) =&gt; matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
+        // Keep the time a result first appeared: the site re-stamps old results
+        const was = cache.events[e.id];
+        const at = was &amp;&amp; was.d &amp;&amp; was.s ? was.s : pe.serial;
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
+      } catch (err) {
+        failed++;
+      }
+    });
+  }
+  // Nothing at all came back: treat as offline, not as fresh data
+  if (failed &amp;&amp; failed === Object.keys(fetched).length) throw new Error("Results could not be read");
+
+  const ids = {};
+  index.events.forEach((e) =&gt; (ids[e.id] = true));
+  for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
+  if (full &amp;&amp; !failed) cache.fullAt = now;
+  await io.save(key, cache);
+
+  const models = riders.map((q, k) =&gt; {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
+}
+
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
+  try {
+    const base = await resolveMeet(cfg.meet, io, now);
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
+  } catch (e) {
+    const old = await io.load(key);
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) =&gt; (m.stale = true));
+    return old;
+  }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
+}
+
+// All riders at a meet, for the picker
+async function listRiders(base, io) {
+  const index = parseIndex(await io.json(base + "index.json"), base);
+  const riders = {};
+  await pool(index.events, BATCH, async (e) =&gt; {
+    try {
+      const pe = parseEvent(await io.json(base + e.id + ".json"));
+      const m = e.name.match(CAT_RE);
+      for (const r of pe.rows) {
+        const k = norm(r.name);
+        if (!riders[k]) riders[k] = { name: niceName(r.name), no: r.no, club: r.club, cat: "" };
+        if (m &amp;&amp; !riders[k].cat) riders[k].cat = m[1];
+      }
+    } catch (err) {}
+  });
+  return Object.values(riders).sort((a, b) =&gt; a.name.localeCompare(b.name));
+}
+
+function parseParam(param, saved) {
+  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", riders: ((saved &amp;&amp; saved.riders) || []).slice() };
+  const p = clean(param);
+  if (!p) return cfg;
+  const i = p.lastIndexOf("|");
+  if (i &gt;= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
+  return cfg;
+}
+
+const clock = (ms) =&gt; {
+  const d = new Date(ms);
+  const h = d.getHours();
+  return (h % 12 || 12) + ":" + String(d.getMinutes()).padStart(2, "0") + (h &lt; 12 ? " AM" : " PM");
+};
+
+const dayMonth = (ms) =&gt; {
+  const m = MONTHS[new Date(ms).getMonth()];
+  return new Date(ms).getDate() + " " + m[0].toUpperCase() + m.slice(1);
+};
+
+// The words on the widget, shared by every size
+function words(m) {
+  const w = {
+    nowLabel: m.finished ? "MEET" : !m.started ? "FIRST UP" : m.breakNow ? "ON BREAK" : m.running ? "ON NOW" : "PAUSED AT",
+    now: m.finished ? "Done" : m.current.no,
+    nowName: m.finished ? "" : m.current.name,
+    next: "–",
+    away: m.undrawn ? "not drawn yet" : "all done",
+    time: "–",
+    timeNote: "",
+    detail: m.undrawn ? "Later start lists still to come" : "No more races listed",
+  };
+  if (m.next) {
+    w.next = m.next.no;
+    w.detail = m.next.name;
+    if (m.ahead &gt; 0) w.away = "in " + m.ahead + (m.ahead === 1 ? " race" : " races");
+    else w.away = m.breakNow ? "after break" : m.running ? "on now" : m.started ? "up next" : "first race";
+
+    if (m.ahead === 0 &amp;&amp; m.started) {
+      w.time = m.breakNow || !m.running ? "Next" : "Now";
+    } else if (m.eta) {
+      w.time = "~" + clock(m.eta);
+      w.timeNote = m.breakAhead ? "or later" : m.running ? "" : "if resuming";
+    } else if (!m.started &amp;&amp; m.meet.dateMs &gt; m.updated) {
+      w.time = dayMonth(m.meet.dateMs);
+      w.timeNote = "race day";
+    } else if (m.afterStart) {
+      w.time = "+" + Math.round(m.afterStart / 60000) + "m";
+      w.timeNote = "after start";
+    } else {
+      w.timeNote = m.started ? "meet paused" : "not started";
+    }
+  } else if (m.awaiting) {
+    w.detail = "Awaiting result: Ev " + m.awaiting.no + " " + m.awaiting.name;
+  }
+  return w;
+}
+
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) =&gt; (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) =&gt; ({ m, i }))
+    .sort((a, b) =&gt; rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) =&gt; x.m);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tasker side: storage in global variables, network, widget layout, setup
+// ---------------------------------------------------------------------------
+
+const TASK = "Race Now";
+const SETUP = "Race Now Setup";
+const WAIT_MS = 12000; // give up on one request after this
+
+function readVar(name) {
+  const v = global(name);
+  return typeof v === "string" &amp;&amp; v &amp;&amp; v !== "%" + name ? v : "";
+}
+
+// Each kind of record keeps only its latest key, so old meets don't pile up
+const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
+
+async function load(name) {
+  try {
+    const rec = JSON.parse(readVar(slot(name)));
+    return rec.key === name ? rec.value : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function save(name, value) {
+  setGlobal(slot(name), JSON.stringify({ key: name, value }));
+}
+
+async function viaFetch(url) {
+  const stop = new AbortController();
+  const timer = setTimeout(() =&gt; stop.abort(), WAIT_MS);
+  try {
+    const r = await fetch(url, { cache: "no-store", signal: stop.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Android's own curl. Requests made together share one connection.
+const MARK = "##race-now##";
+let queue = [];
+
+function flushQueue() {
+  const jobs = queue;
+  queue = [];
+  const urls = jobs.map((j) =&gt; "'" + j.url.replace(/'/g, "") + "'").join(" ");
+  const out = shell("curl -s --max-time 12 -w '" + MARK + "' " + urls, false, 30);
+  const parts = typeof out === "string" ? out.split(MARK) : [];
+  jobs.forEach((j, i) =&gt; (parts[i] &amp;&amp; parts[i].trim() ? j.ok(parts[i]) : j.fail(new Error("No connection"))));
+}
+
+function viaShell(url) {
+  return new Promise((ok, fail) =&gt; {
+    if (!queue.length) setTimeout(flushQueue, 0);
+    queue.push({ url, ok, fail });
+  });
+}
+
+// Use fetch. If it is refused but curl gets through, remember to use curl.
+let route = { shell: viaShell, fetch: viaFetch }[readVar("RNRoute")] || null;
+let choosing = null;
+
+async function chooseRoute() {
+  try {
+    await viaFetch(SITE + "/");
+    setGlobal("RNRoute", "fetch");
+    return viaFetch;
+  } catch (e) {
+    await viaShell(SITE + "/"); // throws when there is no connection at all
+    setGlobal("RNRoute", "shell");
+    return viaShell;
+  }
+}
+
+async function text(url) {
+  if (!route) route = await (choosing = choosing || chooseRoute());
+  return route(url);
+}
+
+const io = { load, save, text, json: async (url) =&gt; JSON.parse(await text(url)) };
+
+const settings = () =&gt; ({ meet: readVar("RNRace") || "auto", rider: clean(readVar("RNRider")) });
+
+// ----- widget layout -----
+
+const COL = { bg: "#0B0B0C", text: "#FFFFFF", dim: "#A8A8AE", accent: "#DFF24A" };
+const scale = Math.min(2, Math.max(0.5, parseFloat(readVar("RNScale")) || 1));
+
+const txt = (str, size, color, bold) =&gt; ({
+  type: "Text", text: String(str), textSize: Math.round(size * scale), color, bold: bold !== false, maxLines: 1,
+});
+const gap = (n) =&gt; (n ? { type: "Spacer", width: Math.round(n * scale) } : { type: "Spacer", isWeighted: true });
+
+function frame(children, task) {
+  return JSON.stringify({
+    type: "Column", fillMaxSize: true, useMaterialYouColors: false, backgroundColor: COL.bg, cornerRadius: 20,
+    paddingStart: 14, paddingEnd: 12, paddingTop: 9, paddingBottom: 9,
+    horizontalAlignment: "Start", verticalAlignment: "Center", task, children,
+  });
+}
+
+const message = (title, body, task) =&gt;
+  frame([txt(title, 16, COL.accent), Object.assign(txt(body, 13, COL.text, false), { maxLines: 4 })], task || SETUP);
+
+// Android widgets don't shrink text to fit, so pick the size from the length
+const fit = (str, sizes) =&gt; sizes[Math.min(sizes.length - 1, Math.max(0, String(str).length - 3))];
+
+function col(width, head, value, note, size, color) {
+  const [, main, ampm] = String(value).match(/^(.*?)(?: ([AP]M))?$/);
+  const big = [txt(main, size, color)];
+  if (ampm) big.push(gap(3), txt(ampm, 13, color));
+  const c = {
+    type: "Column", horizontalAlignment: "Start",
+    children: [
+      txt(head, 10, COL.dim),
+      { type: "Row", verticalAlignment: "Center", height: Math.round(40 * scale), children: big },
+      txt(note || " ", 14, color),
+    ],
+  };
+  if (width) c.width = Math.round(width * scale);
+  else c.isWeighted = true;
+  return c;
+}
+
+function layout(m) {
+  if (!m.rider) return message("Race Now", 'No rider matching "' + m.query + '" at ' + m.meet.short + " yet. Tap to choose a rider.");
+  const t = words(m);
+  const same = m.next &amp;&amp; m.ahead === 0;
+  const rows = [
+    {
+      type: "Row", fillMaxWidth: true, verticalAlignment: "Center",
+      children: [
+        Object.assign(txt(m.rider, 14, COL.text), { task: SETUP }), // tap the name to change rider
+        gap(),
+        txt((m.stale ? "Offline, as of " : "Updated ") + clock(m.updated), 10, m.stale ? COL.accent : COL.dim, false),
+      ],
+    },
+    gap(),
+    {
+      type: "Row", fillMaxWidth: true, verticalAlignment: "Top",
+      children: [
+        col(66, t.nowLabel, t.now, "", fit(t.now, [30, 24]), COL.text),
+        col(90, "NEXT RACE", t.next, t.away, fit(t.next, [30, 26]), COL.accent),
+        col(0, "EST. TIME", t.time, t.timeNote, t.time.length &gt; 8 ? 22 : 28, COL.text),
+      ],
+    },
+    gap(),
+  ];
+  if (t.nowName &amp;&amp; !same) rows.push(txt(t.now + "  " + t.nowName, 12, COL.text));
+  rows.push(txt(m.next ? t.next + "  " + t.detail : t.detail, 12, m.next ? COL.accent : COL.dim));
+  return frame(rows, TASK);
+}
+
+// Minutes until the timer should ask the site for new data
+function wait(m) {
+  if (m.running &amp;&amp; (m.next || m.undrawn)) return 5;
+  if (!m.started &amp;&amp; m.meet.dateMs &gt; m.updated) return 60;
+  return m.next || m.undrawn ? 15 : 60;
+}
+
+// ----- the tasks -----
+
+// Tasker stops a script after 50 seconds, so give up just before that and say why
+const inTime = (job) =&gt;
+  Promise.race([job, new Promise((_, no) =&gt; setTimeout(() =&gt; no(new Error("The connection is too slow")), 44000))]);
+
+const later = (msg) =&gt; "(" + msg + ")"; // a list entry that isn't a real choice
+const list = (names) =&gt; names.map((n) =&gt; n.replace(/,/g, " ")).join(",");
+
+const steps = {
+  // draw the widget. forced: a tap. Otherwise the timer, which only fetches when due.
+  async draw(forced) {
+    const cfg = settings();
+    if (!cfg.rider) return setLocal("rnlayout", message("Race Now", "Tap to choose a race and rider."));
+    const key = "model-" + hash(norm(cfg.meet) + "|" + norm(cfg.rider));
+    const now = Date.now();
+    let m = null;
+    if (!forced &amp;&amp; now &lt; (parseFloat(readVar("RNDue")) || 0)) {
+      m = await load(key);
+      if (!validModel(m)) m = null;
+    }
+    if (!m) {
+      try {
+        m = await inTime(loadModel(cfg, io, now));
+        setGlobal("RNDue", String(now + (m.stale ? 0 : wait(m) * 60000 - 60000)));
+      } catch (e) {
+        m = await load(key);
+        if (!validModel(m)) {
+          const why = "Could not load results: " + String(e.message || e) + ". Tap to try again.";
+          return setLocal("rnlayout", message("Race Now", why, TASK));
+        }
+        m.stale = true;
+      }
+    }
+    setLocal("rnlayout", layout(m));
+  },
+
+  async races() {
+    let names = ["Auto"];
+    try {
+      names = names.concat((await getMeets(io, Date.now(), true)).map((m) =&gt; m.title));
+    } catch (e) {
+      names = [later("No connection. Try again later")];
+    }
+    setLocal("rnraces", list(names));
+  },
+
+  async riders(picked) {
+    let names;
+    try {
+      const meets = await getMeets(io, Date.now());
+      const hit = meets.find((m) =&gt; list([m.title]) === picked);
+      if (picked !== "Auto" &amp;&amp; !hit) names = [later("No race chosen")];
+      else {
+        const meet = hit ? hit.base : "auto";
+        names = (await inTime(listRiders(await resolveMeet(meet, io, Date.now()), io))).map((r) =&gt; r.name);
+        if (!names.length) names = [later("Start lists are not published yet")];
+        else setLocal("rnrace", meet);
+      }
+    } catch (e) {
+      names = [later("Could not load riders. Try again later")];
+    }
+    setLocal("rnriders", list(names));
+  },
+
+  // Nothing is saved until a real rider is picked
+  // (after a cancel, Tasker still holds the choice from the race list)
+  async store(picked, race, riders) {
+    if (!picked || picked[0] === "(" || !race || !riders.split(",").includes(picked)) return;
+    setGlobal("RNRace", race);
+    setGlobal("RNRider", picked);
+    setGlobal("RNDue", "0");
+    flash("Race Now: following " + picked);
+  },
+};
+
+  try {
+    await steps.races();
+  } catch (e) {
+    flash("Race Now: " + String(e.message || e));
+  }
+})().then(function () { exit(); }, function () { exit(); });</Str>
+			<Str sr="arg1" ve="3"/>
+			<Int sr="arg2" val="0"/>
+			<Int sr="arg3" val="50"/>
+		</Action>
+		<Action sr="act1" ve="7">
+			<code>378</code>
+			<se>false</se>
+			<Bundle sr="arg0">
+				<Vals sr="val">
+					<net.dinglisch.android.tasker.RELEVANT_VARIABLES>&lt;StringArray sr=""/&gt;</net.dinglisch.android.tasker.RELEVANT_VARIABLES>
+					<net.dinglisch.android.tasker.RELEVANT_VARIABLES-type>[Ljava.lang.String;</net.dinglisch.android.tasker.RELEVANT_VARIABLES-type>
+				</Vals>
+			</Bundle>
+			<Int sr="arg1" val="0"/>
+			<Str sr="arg2" ve="3">Which race?</Str>
+			<Str sr="arg3" ve="3">%rnraces</Str>
+			<Str sr="arg4" ve="3"/>
+			<Str sr="arg5" ve="3"/>
+			<Str sr="arg6" ve="3"/>
+			<Str sr="arg7" ve="3"/>
+			<Str sr="arg8" ve="3"/>
+			<Int sr="arg9" val="120"/>
+			<Int sr="arg10" val="0"/>
+			<Int sr="arg11" val="0"/>
+			<Int sr="arg12" val="1"/>
+			<Str sr="arg13" ve="3"/>
+		</Action>
+		<Action sr="act2" ve="7">
+			<code>129</code>
+			<Str sr="arg0" ve="3">(async function () {
+// Race Now for Android (Tasker). Based on Race Day by justinkoke:
+// https://github.com/justinkoke/race-day-widget
+const SITE = "https://6-v.org";
+const FULL_SCAN_MS = 30 * 60 * 1000; // re-read every event this often
+const MEETS_MS = 3 * 60 * 60 * 1000; // re-read the race list this often
+const PAUSED_MS = 45 * 60 * 1000; // no result for this long = meet is paused
+const STOPPED_MS = 3 * 60 * 60 * 1000; // no result for this long = finished for the day
+const BATCH = 8; // parallel requests
+const LOOKAHEAD = 8; // events past the last result to check for new results
+
+// ---------------------------------------------------------------------------
+// Data: parsing and model (no Scriptable APIs in this section)
+// ---------------------------------------------------------------------------
+
+const clean = (s) =&gt;
+  s == null
+    ? ""
+    : String(s)
+        .replace(/[\u00a0\u2000-\u200a\u3000]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+const norm = (s) =&gt;
+  clean(s)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+function hash(s) {
+  let h = 5381;
+  for (let i = 0; i &lt; s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) &gt;&gt;&gt; 0;
+  return h.toString(36);
+}
+function splitName(raw) {
+  const s = clean(raw);
+  const m = s.match(/^(.*?)\s*\(([^()]*)\)$/);
+  return m ? { name: m[1], club: m[2] } : { name: s, club: "" };
+}
+
+// "Ava STONE" -&gt; "Ava Stone"
+function niceName(name) {
+  return name
+    .split(" ")
+    .map((w) =&gt;
+      w.length &gt; 1 &amp;&amp; w === w.toUpperCase()
+        ? w.toLowerCase().replace(/(^|[-'])(\p{L})/gu, (_, a, b) =&gt; a + b.toUpperCase())
+        : w
+    )
+    .join(" ");
+}
+
+function matchRider(rowName, query) {
+  const a = norm(rowName);
+  const q = norm(query);
+  if (!q) return false;
+  if (a === q) return true;
+  const have = a.split(" ");
+  return q.split(" ").every((t) =&gt; have.includes(t));
+}
+const CAT_RE =
+  /^((?:[MWU]\d{1,2}|Men|Women|Boys|Girls)(?:\s+Under\s+\d+)?(?:\s+[A-E]\s+Grade)?)\s+(.+)$/i;
+
+// Program lines that hold up racing for an unknown time
+const BREAK_RE = /break|lunch|dinner|presentation|program|warm-?\s?up/i;
+
+const MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+
+function parseDate(dateStr) {
+  const m = clean(dateStr).match(/(\d{1,2})\s+([A-Za-z]{3})[a-z]*\s+(\d{4})/);
+  if (!m) return null;
+  const mon = MONTHS.indexOf(m[2].toLowerCase());
+  if (mon &lt; 0) return null;
+  return new Date(parseInt(m[3], 10), mon, parseInt(m[1], 10)).getTime();
+}
+
+// Race links on the 6-v.org home page
+function parseMeetLinks(html) {
+  const out = [];
+  const re = /&lt;a href="(\/archive\/[^"]+\/)"[^&gt;]*&gt;([^&lt;]+)&lt;\/a&gt;/g;
+  let m;
+  while ((m = re.exec(html))) out.push({ title: clean(m[2]), base: SITE + m[1] });
+  return out;
+}
+
+// Usual seconds from one result to the next for a race listed as "8 Laps" or "600m".
+// Fitted to the result times of the December 2026 Shepparton carnival.
+function usualSecs(length) {
+  const m = clean(length).match(/^([\d.]+)\s*(laps?|m)\b/i);
+  const laps = !m ? 5 : /^m/i.test(m[2]) ? parseFloat(m[1]) / 400 : parseFloat(m[1]);
+  return 150 + 25 * Math.min(laps, 60);
+}
+
+function parseIndex(json, base) {
+  const rep = json.report || {};
+  const str = rep.strings || {};
+  const sec = Object.values(json.sections || {}).find((s) =&gt; s.type === "eventindex");
+  if (!sec) throw new Error("No event index");
+  const events = [];
+  let brk = false; // a break is listed between this event and the one before
+  for (const l of sec.lines || []) {
+    if (!Array.isArray(l)) continue;
+    if (!l[4]) {
+      if (events.length &amp;&amp; BREAK_RE.test(clean(l[2]))) brk = true;
+      continue;
+    }
+    events.push({ pos: events.length, no: clean(l[0]), name: clean(l[2]), id: l[4], brk, secs: usualSecs(l[3]) });
+    brk = false;
+  }
+  return {
+    base,
+    short: clean(rep.shortname) || clean(str.title),
+    title: clean(str.title),
+    dateMs: parseDate(str.datestr),
+    status: clean(rep.reportstatus) || (rep.provisional ? "provisional" : "final"),
+    events,
+  };
+}
+
+function parseEvent(json) {
+  const rows = [];
+  let done = false;
+  let blank = false;
+  for (const sec of Object.values(json.sections || {})) {
+    for (const l of sec.lines || []) {
+      if (!Array.isArray(l)) continue;
+      if (!clean(l[2])) {
+        blank = true; // start list not drawn yet
+        continue;
+      }
+      const rank = clean(l[0]);
+      if (rank) done = true;
+      rows.push(
+        Object.assign(splitName(l[2]), { rank, no: clean(l[1]), info: clean(l[3]), time: clean(l[4]) })
+      );
+    }
+    if (/\bResult$/i.test(clean(sec.subheading))) done = true;
+  }
+  if (!rows.length) blank = true;
+  return { done, blank, serial: parseFloat((json.report || {}).serialno) || 0, rows };
+}
+
+// How fast today is going against the usual times: 1 = as usual, 1.2 = 20% slower.
+// done: [{ s: result time, secs, brk }] in program order. Uses the latest 12 results,
+// leaves out breaks, and starts from "as usual" so it works from the first result.
+function pace(done) {
+  const START = 4 * 275; // counts as about four races run at the usual pace
+  let took = START;
+  let usual = START;
+  let open = false; // the last gap was counted, so results posted with it belong to it
+  for (let i = Math.max(1, done.length - 12); i &lt; done.length; i++) {
+    const g = done[i].s - done[i - 1].s;
+    if (g &gt;= 0 &amp;&amp; g &lt;= 20) {
+      if (open) usual += done[i].secs;
+      continue;
+    }
+    open = g &gt; 20 &amp;&amp; g &lt; 15 * 60 &amp;&amp; !done[i].brk;
+    if (open) {
+      took += g;
+      usual += done[i].secs;
+    }
+  }
+  return Math.min(2, Math.max(0.6, took / usual));
+}
+
+// events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
+function buildModel(index, events, riderQuery, now) {
+  const at = (e) =&gt; events[e.id] || {};
+  let lastDone = -1;
+  const done = [];
+  for (const e of index.events) {
+    if (!at(e).d) continue;
+    lastDone = e.pos;
+    done.push({ s: at(e).s, secs: e.secs, brk: e.brk });
+  }
+  // The meet is up to the first event after the last one with a result.
+  // Earlier events without a result were skipped, or are waiting on the judges.
+  const current = index.events[lastDone + 1] || null;
+  const lastAt = Math.max(0, ...done.map((x) =&gt; x.s || 0)) * 1000;
+  const started = lastDone &gt;= 0;
+  const running = started &amp;&amp; !!current &amp;&amp; now - lastAt &lt; PAUSED_MS;
+
+  const mine = index.events.filter((e) =&gt; at(e).r);
+  const next = mine.find((e) =&gt; e.pos &gt; lastDone) || null;
+  const awaiting = mine.filter((e) =&gt; e.pos &lt; lastDone &amp;&amp; !at(e).d).pop() || null;
+  const cats = mine.map((e) =&gt; (e.name.match(CAT_RE) || [])[1]).filter(Boolean);
+  const undrawn = index.events.some(
+    (e) =&gt; e.pos &gt; lastDone &amp;&amp; at(e).b &amp;&amp; cats.some((c) =&gt; e.name.toLowerCase().startsWith(c.toLowerCase() + " "))
+  );
+
+  const brief = (e) =&gt; e &amp;&amp; { no: e.no, name: e.name };
+  const model = {
+    meet: { short: index.short, base: index.base, dateMs: index.dateMs },
+    query: riderQuery,
+    updated: now,
+    rider: mine.length ? niceName(at(mine[0]).r.name) : null,
+    started,
+    running,
+    finished: !current,
+    current: brief(current),
+    next: brief(next),
+    awaiting: brief(awaiting),
+    undrawn,
+    // breaks: straight after the last result, and anywhere before the rider's race
+    breakNow: started &amp;&amp; !!current &amp;&amp; current.brk,
+    breakAhead: started &amp;&amp; !!next &amp;&amp; index.events.some((e) =&gt; e.brk &amp;&amp; e.pos &gt; lastDone &amp;&amp; e.pos &lt;= next.pos),
+    ahead: next ? next.pos - lastDone - 1 : null,
+    eta: null, // clock time
+    afterStart: null, // before racing starts: time from the first race, in ms
+  };
+
+  if (next &amp;&amp; model.ahead &gt; 0) {
+    const p = pace(done) * 1000;
+    const before = index.events.slice(lastDone + 1, next.pos).map((e) =&gt; e.secs * p);
+    const all = before.reduce((x, y) =&gt; x + y, 0);
+    if (!started) model.afterStart = all;
+    // If the race on now is overdue, the ones after it still need their time
+    else if (running) model.eta = Math.max(lastAt + all, now + all - before[0]);
+    // Long gap: the best guess is as if racing resumes now. Not overnight.
+    else if (now - lastAt &lt; STOPPED_MS) model.eta = now + all;
+  }
+  return model;
+}
+
+async function pool(items, size, fn) {
+  let i = 0;
+  const run = async () =&gt; {
+    while (i &lt; items.length) await fn(items[i++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, run));
+}
+
+// io: { json(url), text(url), load(name), save(name, obj) }
+async function getMeets(io, now, force) {
+  const cached = await io.load("meets");
+  if (!force &amp;&amp; cached &amp;&amp; now - cached.at &lt; MEETS_MS) return cached.list;
+  try {
+    const links = parseMeetLinks(await io.text(SITE + "/"));
+    const list = [];
+    await pool(links, BATCH, async (l) =&gt; {
+      try {
+        const idx = parseIndex(await io.json(l.base + "index.json"), l.base);
+        list.push({ title: l.title, base: l.base, short: idx.short, dateMs: idx.dateMs });
+      } catch (e) {
+        // not a carnival with an event index (e.g. a road race): skip
+      }
+    });
+    list.sort((a, b) =&gt; links.findIndex((l) =&gt; l.base === a.base) - links.findIndex((l) =&gt; l.base === b.base));
+    await io.save("meets", { at: now, list });
+    return list;
+  } catch (e) {
+    if (cached) return cached.list;
+    throw e;
+  }
+}
+
+function meetBase(s) {
+  s = clean(s);
+  if (/^https?:\/\//i.test(s)) return s.replace(/index\.html$/, "").replace(/\/?$/, "/");
+  if (/^\/archive\//.test(s)) return SITE + s.replace(/\/?$/, "/");
+  if (/^\d{4}\//.test(s)) return SITE + "/archive/" + s.replace(/\/?$/, "/");
+  return null;
+}
+
+function pickAuto(list, now) {
+  const d = new Date(now);
+  const today = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const dated = list.filter((m) =&gt; m.dateMs != null);
+  const on = dated.find((m) =&gt; m.dateMs === today);
+  if (on) return on;
+  const future = dated.filter((m) =&gt; m.dateMs &gt; today).sort((a, b) =&gt; a.dateMs - b.dateMs);
+  if (future.length) return future[0];
+  const past = dated.sort((a, b) =&gt; b.dateMs - a.dateMs);
+  return past[0] || list[0] || null;
+}
+
+async function resolveMeet(meet, io, now) {
+  const direct = meetBase(meet || "");
+  if (direct) return direct;
+  const list = await getMeets(io, now);
+  const q = norm(meet || "auto");
+  if (q &amp;&amp; q !== "auto") {
+    const hit = list.find(
+      (m) =&gt; norm(m.title).includes(q) || norm(m.short).includes(q) || m.base.toLowerCase().includes("/" + q + "/")
+    );
+    if (hit) return hit.base;
+    throw new Error('Race "' + meet + '" not found');
+  }
+  const pick = pickAuto(list, now);
+  if (!pick) throw new Error("No races found");
+  return pick.base;
+}
+
+// Stored files can be damaged or from another version: use them only if they fit
+const isObj = (o) =&gt; !!o &amp;&amp; typeof o === "object" &amp;&amp; !Array.isArray(o);
+
+const validRow = (r) =&gt; r === null || (isObj(r) &amp;&amp; typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =&gt;
+  isObj(c) &amp;&amp;
+  typeof c.fullAt === "number" &amp;&amp;
+  isObj(c.events) &amp;&amp;
+  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; Array.isArray(ce.r) &amp;&amp; ce.r.length === count &amp;&amp; ce.r.every(validRow));
+
+// one rider's summary
+const validModel = (m) =&gt;
+  isObj(m) &amp;&amp;
+  isObj(m.meet) &amp;&amp;
+  typeof m.query === "string" &amp;&amp;
+  typeof m.updated === "number" &amp;&amp;
+  typeof m.breakNow === "boolean" &amp;&amp;
+  (m.finished === true || isObj(m.current)) &amp;&amp;
+  (m.next === null || (isObj(m.next) &amp;&amp; typeof m.ahead === "number"));
+
+// every followed rider's summary
+const validAll = (t, count) =&gt;
+  isObj(t) &amp;&amp; isObj(t.meet) &amp;&amp; typeof t.updated === "number" &amp;&amp; Array.isArray(t.models) &amp;&amp; t.models.length === count &amp;&amp; t.models.every(validModel);
+
+const splitRiders = (str) =&gt; clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
+function readConfig(raw) {
+  const o = isObj(raw) ? raw : {};
+  const str = (v) =&gt; (typeof v === "string" ? clean(v) : "");
+  const meet = str(o.meet) || "auto";
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r &amp;&amp; !riders.some((x) =&gt; norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
+}
+
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
+  let cache = await io.load(key);
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
+  const index = parseIndex(await io.json(base + "index.json"), base);
+  const full = now - cache.fullAt &gt; FULL_SCAN_MS || !Object.keys(cache.events).length;
+  const fetched = {};
+  let failed = 0;
+
+  // Each new result moves the window along, so repeat until nothing is left
+  for (;;) {
+    let lastDone = -1;
+    for (const e of index.events) {
+      const ce = cache.events[e.id];
+      if (ce &amp;&amp; ce.d) lastDone = e.pos;
+    }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() =&gt; -1);
+    for (const e of index.events) {
+      const ce = cache.events[e.id];
+      if (!ce || ce.d || e.pos &lt;= lastDone) continue;
+      ce.r.forEach((row, k) =&gt; {
+        if (row &amp;&amp; nexts[k] &lt; 0) nexts[k] = e.pos;
+      });
+    }
+    const nextPos = Math.max(-1, ...nexts);
+    const todo = index.events.filter((e) =&gt; {
+      if (fetched[e.id]) return false;
+      const ce = cache.events[e.id];
+      if (!ce || full) return true;
+      if (ce.d) return false;
+      return ce.r.some(Boolean) || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
+    });
+    if (!todo.length) break;
+    await pool(todo, BATCH, async (e) =&gt; {
+      fetched[e.id] = true;
+      try {
+        const pe = parseEvent(await io.json(base + e.id + ".json"));
+        const rows = riders.map((q) =&gt; {
+          const row = pe.rows.find((r) =&gt; matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
+        // Keep the time a result first appeared: the site re-stamps old results
+        const was = cache.events[e.id];
+        const at = was &amp;&amp; was.d &amp;&amp; was.s ? was.s : pe.serial;
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
+      } catch (err) {
+        failed++;
+      }
+    });
+  }
+  // Nothing at all came back: treat as offline, not as fresh data
+  if (failed &amp;&amp; failed === Object.keys(fetched).length) throw new Error("Results could not be read");
+
+  const ids = {};
+  index.events.forEach((e) =&gt; (ids[e.id] = true));
+  for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
+  if (full &amp;&amp; !failed) cache.fullAt = now;
+  await io.save(key, cache);
+
+  const models = riders.map((q, k) =&gt; {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
+}
+
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
+  try {
+    const base = await resolveMeet(cfg.meet, io, now);
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
+  } catch (e) {
+    const old = await io.load(key);
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) =&gt; (m.stale = true));
+    return old;
+  }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
+}
+
+// All riders at a meet, for the picker
+async function listRiders(base, io) {
+  const index = parseIndex(await io.json(base + "index.json"), base);
+  const riders = {};
+  await pool(index.events, BATCH, async (e) =&gt; {
+    try {
+      const pe = parseEvent(await io.json(base + e.id + ".json"));
+      const m = e.name.match(CAT_RE);
+      for (const r of pe.rows) {
+        const k = norm(r.name);
+        if (!riders[k]) riders[k] = { name: niceName(r.name), no: r.no, club: r.club, cat: "" };
+        if (m &amp;&amp; !riders[k].cat) riders[k].cat = m[1];
+      }
+    } catch (err) {}
+  });
+  return Object.values(riders).sort((a, b) =&gt; a.name.localeCompare(b.name));
+}
+
+function parseParam(param, saved) {
+  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", riders: ((saved &amp;&amp; saved.riders) || []).slice() };
+  const p = clean(param);
+  if (!p) return cfg;
+  const i = p.lastIndexOf("|");
+  if (i &gt;= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
+  return cfg;
+}
+
+const clock = (ms) =&gt; {
+  const d = new Date(ms);
+  const h = d.getHours();
+  return (h % 12 || 12) + ":" + String(d.getMinutes()).padStart(2, "0") + (h &lt; 12 ? " AM" : " PM");
+};
+
+const dayMonth = (ms) =&gt; {
+  const m = MONTHS[new Date(ms).getMonth()];
+  return new Date(ms).getDate() + " " + m[0].toUpperCase() + m.slice(1);
+};
+
+// The words on the widget, shared by every size
+function words(m) {
+  const w = {
+    nowLabel: m.finished ? "MEET" : !m.started ? "FIRST UP" : m.breakNow ? "ON BREAK" : m.running ? "ON NOW" : "PAUSED AT",
+    now: m.finished ? "Done" : m.current.no,
+    nowName: m.finished ? "" : m.current.name,
+    next: "–",
+    away: m.undrawn ? "not drawn yet" : "all done",
+    time: "–",
+    timeNote: "",
+    detail: m.undrawn ? "Later start lists still to come" : "No more races listed",
+  };
+  if (m.next) {
+    w.next = m.next.no;
+    w.detail = m.next.name;
+    if (m.ahead &gt; 0) w.away = "in " + m.ahead + (m.ahead === 1 ? " race" : " races");
+    else w.away = m.breakNow ? "after break" : m.running ? "on now" : m.started ? "up next" : "first race";
+
+    if (m.ahead === 0 &amp;&amp; m.started) {
+      w.time = m.breakNow || !m.running ? "Next" : "Now";
+    } else if (m.eta) {
+      w.time = "~" + clock(m.eta);
+      w.timeNote = m.breakAhead ? "or later" : m.running ? "" : "if resuming";
+    } else if (!m.started &amp;&amp; m.meet.dateMs &gt; m.updated) {
+      w.time = dayMonth(m.meet.dateMs);
+      w.timeNote = "race day";
+    } else if (m.afterStart) {
+      w.time = "+" + Math.round(m.afterStart / 60000) + "m";
+      w.timeNote = "after start";
+    } else {
+      w.timeNote = m.started ? "meet paused" : "not started";
+    }
+  } else if (m.awaiting) {
+    w.detail = "Awaiting result: Ev " + m.awaiting.no + " " + m.awaiting.name;
+  }
+  return w;
+}
+
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) =&gt; (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) =&gt; ({ m, i }))
+    .sort((a, b) =&gt; rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) =&gt; x.m);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tasker side: storage in global variables, network, widget layout, setup
+// ---------------------------------------------------------------------------
+
+const TASK = "Race Now";
+const SETUP = "Race Now Setup";
+const WAIT_MS = 12000; // give up on one request after this
+
+function readVar(name) {
+  const v = global(name);
+  return typeof v === "string" &amp;&amp; v &amp;&amp; v !== "%" + name ? v : "";
+}
+
+// Each kind of record keeps only its latest key, so old meets don't pile up
+const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
+
+async function load(name) {
+  try {
+    const rec = JSON.parse(readVar(slot(name)));
+    return rec.key === name ? rec.value : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function save(name, value) {
+  setGlobal(slot(name), JSON.stringify({ key: name, value }));
+}
+
+async function viaFetch(url) {
+  const stop = new AbortController();
+  const timer = setTimeout(() =&gt; stop.abort(), WAIT_MS);
+  try {
+    const r = await fetch(url, { cache: "no-store", signal: stop.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Android's own curl. Requests made together share one connection.
+const MARK = "##race-now##";
+let queue = [];
+
+function flushQueue() {
+  const jobs = queue;
+  queue = [];
+  const urls = jobs.map((j) =&gt; "'" + j.url.replace(/'/g, "") + "'").join(" ");
+  const out = shell("curl -s --max-time 12 -w '" + MARK + "' " + urls, false, 30);
+  const parts = typeof out === "string" ? out.split(MARK) : [];
+  jobs.forEach((j, i) =&gt; (parts[i] &amp;&amp; parts[i].trim() ? j.ok(parts[i]) : j.fail(new Error("No connection"))));
+}
+
+function viaShell(url) {
+  return new Promise((ok, fail) =&gt; {
+    if (!queue.length) setTimeout(flushQueue, 0);
+    queue.push({ url, ok, fail });
+  });
+}
+
+// Use fetch. If it is refused but curl gets through, remember to use curl.
+let route = { shell: viaShell, fetch: viaFetch }[readVar("RNRoute")] || null;
+let choosing = null;
+
+async function chooseRoute() {
+  try {
+    await viaFetch(SITE + "/");
+    setGlobal("RNRoute", "fetch");
+    return viaFetch;
+  } catch (e) {
+    await viaShell(SITE + "/"); // throws when there is no connection at all
+    setGlobal("RNRoute", "shell");
+    return viaShell;
+  }
+}
+
+async function text(url) {
+  if (!route) route = await (choosing = choosing || chooseRoute());
+  return route(url);
+}
+
+const io = { load, save, text, json: async (url) =&gt; JSON.parse(await text(url)) };
+
+const settings = () =&gt; ({ meet: readVar("RNRace") || "auto", rider: clean(readVar("RNRider")) });
+
+// ----- widget layout -----
+
+const COL = { bg: "#0B0B0C", text: "#FFFFFF", dim: "#A8A8AE", accent: "#DFF24A" };
+const scale = Math.min(2, Math.max(0.5, parseFloat(readVar("RNScale")) || 1));
+
+const txt = (str, size, color, bold) =&gt; ({
+  type: "Text", text: String(str), textSize: Math.round(size * scale), color, bold: bold !== false, maxLines: 1,
+});
+const gap = (n) =&gt; (n ? { type: "Spacer", width: Math.round(n * scale) } : { type: "Spacer", isWeighted: true });
+
+function frame(children, task) {
+  return JSON.stringify({
+    type: "Column", fillMaxSize: true, useMaterialYouColors: false, backgroundColor: COL.bg, cornerRadius: 20,
+    paddingStart: 14, paddingEnd: 12, paddingTop: 9, paddingBottom: 9,
+    horizontalAlignment: "Start", verticalAlignment: "Center", task, children,
+  });
+}
+
+const message = (title, body, task) =&gt;
+  frame([txt(title, 16, COL.accent), Object.assign(txt(body, 13, COL.text, false), { maxLines: 4 })], task || SETUP);
+
+// Android widgets don't shrink text to fit, so pick the size from the length
+const fit = (str, sizes) =&gt; sizes[Math.min(sizes.length - 1, Math.max(0, String(str).length - 3))];
+
+function col(width, head, value, note, size, color) {
+  const [, main, ampm] = String(value).match(/^(.*?)(?: ([AP]M))?$/);
+  const big = [txt(main, size, color)];
+  if (ampm) big.push(gap(3), txt(ampm, 13, color));
+  const c = {
+    type: "Column", horizontalAlignment: "Start",
+    children: [
+      txt(head, 10, COL.dim),
+      { type: "Row", verticalAlignment: "Center", height: Math.round(40 * scale), children: big },
+      txt(note || " ", 14, color),
+    ],
+  };
+  if (width) c.width = Math.round(width * scale);
+  else c.isWeighted = true;
+  return c;
+}
+
+function layout(m) {
+  if (!m.rider) return message("Race Now", 'No rider matching "' + m.query + '" at ' + m.meet.short + " yet. Tap to choose a rider.");
+  const t = words(m);
+  const same = m.next &amp;&amp; m.ahead === 0;
+  const rows = [
+    {
+      type: "Row", fillMaxWidth: true, verticalAlignment: "Center",
+      children: [
+        Object.assign(txt(m.rider, 14, COL.text), { task: SETUP }), // tap the name to change rider
+        gap(),
+        txt((m.stale ? "Offline, as of " : "Updated ") + clock(m.updated), 10, m.stale ? COL.accent : COL.dim, false),
+      ],
+    },
+    gap(),
+    {
+      type: "Row", fillMaxWidth: true, verticalAlignment: "Top",
+      children: [
+        col(66, t.nowLabel, t.now, "", fit(t.now, [30, 24]), COL.text),
+        col(90, "NEXT RACE", t.next, t.away, fit(t.next, [30, 26]), COL.accent),
+        col(0, "EST. TIME", t.time, t.timeNote, t.time.length &gt; 8 ? 22 : 28, COL.text),
+      ],
+    },
+    gap(),
+  ];
+  if (t.nowName &amp;&amp; !same) rows.push(txt(t.now + "  " + t.nowName, 12, COL.text));
+  rows.push(txt(m.next ? t.next + "  " + t.detail : t.detail, 12, m.next ? COL.accent : COL.dim));
+  return frame(rows, TASK);
+}
+
+// Minutes until the timer should ask the site for new data
+function wait(m) {
+  if (m.running &amp;&amp; (m.next || m.undrawn)) return 5;
+  if (!m.started &amp;&amp; m.meet.dateMs &gt; m.updated) return 60;
+  return m.next || m.undrawn ? 15 : 60;
+}
+
+// ----- the tasks -----
+
+// Tasker stops a script after 50 seconds, so give up just before that and say why
+const inTime = (job) =&gt;
+  Promise.race([job, new Promise((_, no) =&gt; setTimeout(() =&gt; no(new Error("The connection is too slow")), 44000))]);
+
+const later = (msg) =&gt; "(" + msg + ")"; // a list entry that isn't a real choice
+const list = (names) =&gt; names.map((n) =&gt; n.replace(/,/g, " ")).join(",");
+
+const steps = {
+  // draw the widget. forced: a tap. Otherwise the timer, which only fetches when due.
+  async draw(forced) {
+    const cfg = settings();
+    if (!cfg.rider) return setLocal("rnlayout", message("Race Now", "Tap to choose a race and rider."));
+    const key = "model-" + hash(norm(cfg.meet) + "|" + norm(cfg.rider));
+    const now = Date.now();
+    let m = null;
+    if (!forced &amp;&amp; now &lt; (parseFloat(readVar("RNDue")) || 0)) {
+      m = await load(key);
+      if (!validModel(m)) m = null;
+    }
+    if (!m) {
+      try {
+        m = await inTime(loadModel(cfg, io, now));
+        setGlobal("RNDue", String(now + (m.stale ? 0 : wait(m) * 60000 - 60000)));
+      } catch (e) {
+        m = await load(key);
+        if (!validModel(m)) {
+          const why = "Could not load results: " + String(e.message || e) + ". Tap to try again.";
+          return setLocal("rnlayout", message("Race Now", why, TASK));
+        }
+        m.stale = true;
+      }
+    }
+    setLocal("rnlayout", layout(m));
+  },
+
+  async races() {
+    let names = ["Auto"];
+    try {
+      names = names.concat((await getMeets(io, Date.now(), true)).map((m) =&gt; m.title));
+    } catch (e) {
+      names = [later("No connection. Try again later")];
+    }
+    setLocal("rnraces", list(names));
+  },
+
+  async riders(picked) {
+    let names;
+    try {
+      const meets = await getMeets(io, Date.now());
+      const hit = meets.find((m) =&gt; list([m.title]) === picked);
+      if (picked !== "Auto" &amp;&amp; !hit) names = [later("No race chosen")];
+      else {
+        const meet = hit ? hit.base : "auto";
+        names = (await inTime(listRiders(await resolveMeet(meet, io, Date.now()), io))).map((r) =&gt; r.name);
+        if (!names.length) names = [later("Start lists are not published yet")];
+        else setLocal("rnrace", meet);
+      }
+    } catch (e) {
+      names = [later("Could not load riders. Try again later")];
+    }
+    setLocal("rnriders", list(names));
+  },
+
+  // Nothing is saved until a real rider is picked
+  // (after a cancel, Tasker still holds the choice from the race list)
+  async store(picked, race, riders) {
+    if (!picked || picked[0] === "(" || !race || !riders.split(",").includes(picked)) return;
+    setGlobal("RNRace", race);
+    setGlobal("RNRider", picked);
+    setGlobal("RNDue", "0");
+    flash("Race Now: following " + picked);
+  },
+};
+
+  try {
+    await steps.riders(typeof ld_selected === "undefined" ? "" : String(ld_selected));
+  } catch (e) {
+    flash("Race Now: " + String(e.message || e));
+  }
+})().then(function () { exit(); }, function () { exit(); });</Str>
+			<Str sr="arg1" ve="3"/>
+			<Int sr="arg2" val="0"/>
+			<Int sr="arg3" val="50"/>
+		</Action>
+		<Action sr="act3" ve="7">
+			<code>378</code>
+			<se>false</se>
+			<Bundle sr="arg0">
+				<Vals sr="val">
+					<net.dinglisch.android.tasker.RELEVANT_VARIABLES>&lt;StringArray sr=""/&gt;</net.dinglisch.android.tasker.RELEVANT_VARIABLES>
+					<net.dinglisch.android.tasker.RELEVANT_VARIABLES-type>[Ljava.lang.String;</net.dinglisch.android.tasker.RELEVANT_VARIABLES-type>
+				</Vals>
+			</Bundle>
+			<Int sr="arg1" val="0"/>
+			<Str sr="arg2" ve="3">Which rider?</Str>
+			<Str sr="arg3" ve="3">%rnriders</Str>
+			<Str sr="arg4" ve="3"/>
+			<Str sr="arg5" ve="3"/>
+			<Str sr="arg6" ve="3"/>
+			<Str sr="arg7" ve="3"/>
+			<Str sr="arg8" ve="3"/>
+			<Int sr="arg9" val="120"/>
+			<Int sr="arg10" val="0"/>
+			<Int sr="arg11" val="0"/>
+			<Int sr="arg12" val="0"/>
+			<Str sr="arg13" ve="3"/>
+		</Action>
+		<Action sr="act4" ve="7">
+			<code>129</code>
+			<Str sr="arg0" ve="3">(async function () {
+// Race Now for Android (Tasker). Based on Race Day by justinkoke:
+// https://github.com/justinkoke/race-day-widget
+const SITE = "https://6-v.org";
+const FULL_SCAN_MS = 30 * 60 * 1000; // re-read every event this often
+const MEETS_MS = 3 * 60 * 60 * 1000; // re-read the race list this often
+const PAUSED_MS = 45 * 60 * 1000; // no result for this long = meet is paused
+const STOPPED_MS = 3 * 60 * 60 * 1000; // no result for this long = finished for the day
+const BATCH = 8; // parallel requests
+const LOOKAHEAD = 8; // events past the last result to check for new results
+
+// ---------------------------------------------------------------------------
+// Data: parsing and model (no Scriptable APIs in this section)
+// ---------------------------------------------------------------------------
+
+const clean = (s) =&gt;
+  s == null
+    ? ""
+    : String(s)
+        .replace(/[\u00a0\u2000-\u200a\u3000]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+const norm = (s) =&gt;
+  clean(s)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+function hash(s) {
+  let h = 5381;
+  for (let i = 0; i &lt; s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) &gt;&gt;&gt; 0;
+  return h.toString(36);
+}
+function splitName(raw) {
+  const s = clean(raw);
+  const m = s.match(/^(.*?)\s*\(([^()]*)\)$/);
+  return m ? { name: m[1], club: m[2] } : { name: s, club: "" };
+}
+
+// "Ava STONE" -&gt; "Ava Stone"
+function niceName(name) {
+  return name
+    .split(" ")
+    .map((w) =&gt;
+      w.length &gt; 1 &amp;&amp; w === w.toUpperCase()
+        ? w.toLowerCase().replace(/(^|[-'])(\p{L})/gu, (_, a, b) =&gt; a + b.toUpperCase())
+        : w
+    )
+    .join(" ");
+}
+
+function matchRider(rowName, query) {
+  const a = norm(rowName);
+  const q = norm(query);
+  if (!q) return false;
+  if (a === q) return true;
+  const have = a.split(" ");
+  return q.split(" ").every((t) =&gt; have.includes(t));
+}
+const CAT_RE =
+  /^((?:[MWU]\d{1,2}|Men|Women|Boys|Girls)(?:\s+Under\s+\d+)?(?:\s+[A-E]\s+Grade)?)\s+(.+)$/i;
+
+// Program lines that hold up racing for an unknown time
+const BREAK_RE = /break|lunch|dinner|presentation|program|warm-?\s?up/i;
+
+const MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+
+function parseDate(dateStr) {
+  const m = clean(dateStr).match(/(\d{1,2})\s+([A-Za-z]{3})[a-z]*\s+(\d{4})/);
+  if (!m) return null;
+  const mon = MONTHS.indexOf(m[2].toLowerCase());
+  if (mon &lt; 0) return null;
+  return new Date(parseInt(m[3], 10), mon, parseInt(m[1], 10)).getTime();
+}
+
+// Race links on the 6-v.org home page
+function parseMeetLinks(html) {
+  const out = [];
+  const re = /&lt;a href="(\/archive\/[^"]+\/)"[^&gt;]*&gt;([^&lt;]+)&lt;\/a&gt;/g;
+  let m;
+  while ((m = re.exec(html))) out.push({ title: clean(m[2]), base: SITE + m[1] });
+  return out;
+}
+
+// Usual seconds from one result to the next for a race listed as "8 Laps" or "600m".
+// Fitted to the result times of the December 2026 Shepparton carnival.
+function usualSecs(length) {
+  const m = clean(length).match(/^([\d.]+)\s*(laps?|m)\b/i);
+  const laps = !m ? 5 : /^m/i.test(m[2]) ? parseFloat(m[1]) / 400 : parseFloat(m[1]);
+  return 150 + 25 * Math.min(laps, 60);
+}
+
+function parseIndex(json, base) {
+  const rep = json.report || {};
+  const str = rep.strings || {};
+  const sec = Object.values(json.sections || {}).find((s) =&gt; s.type === "eventindex");
+  if (!sec) throw new Error("No event index");
+  const events = [];
+  let brk = false; // a break is listed between this event and the one before
+  for (const l of sec.lines || []) {
+    if (!Array.isArray(l)) continue;
+    if (!l[4]) {
+      if (events.length &amp;&amp; BREAK_RE.test(clean(l[2]))) brk = true;
+      continue;
+    }
+    events.push({ pos: events.length, no: clean(l[0]), name: clean(l[2]), id: l[4], brk, secs: usualSecs(l[3]) });
+    brk = false;
+  }
+  return {
+    base,
+    short: clean(rep.shortname) || clean(str.title),
+    title: clean(str.title),
+    dateMs: parseDate(str.datestr),
+    status: clean(rep.reportstatus) || (rep.provisional ? "provisional" : "final"),
+    events,
+  };
+}
+
+function parseEvent(json) {
+  const rows = [];
+  let done = false;
+  let blank = false;
+  for (const sec of Object.values(json.sections || {})) {
+    for (const l of sec.lines || []) {
+      if (!Array.isArray(l)) continue;
+      if (!clean(l[2])) {
+        blank = true; // start list not drawn yet
+        continue;
+      }
+      const rank = clean(l[0]);
+      if (rank) done = true;
+      rows.push(
+        Object.assign(splitName(l[2]), { rank, no: clean(l[1]), info: clean(l[3]), time: clean(l[4]) })
+      );
+    }
+    if (/\bResult$/i.test(clean(sec.subheading))) done = true;
+  }
+  if (!rows.length) blank = true;
+  return { done, blank, serial: parseFloat((json.report || {}).serialno) || 0, rows };
+}
+
+// How fast today is going against the usual times: 1 = as usual, 1.2 = 20% slower.
+// done: [{ s: result time, secs, brk }] in program order. Uses the latest 12 results,
+// leaves out breaks, and starts from "as usual" so it works from the first result.
+function pace(done) {
+  const START = 4 * 275; // counts as about four races run at the usual pace
+  let took = START;
+  let usual = START;
+  let open = false; // the last gap was counted, so results posted with it belong to it
+  for (let i = Math.max(1, done.length - 12); i &lt; done.length; i++) {
+    const g = done[i].s - done[i - 1].s;
+    if (g &gt;= 0 &amp;&amp; g &lt;= 20) {
+      if (open) usual += done[i].secs;
+      continue;
+    }
+    open = g &gt; 20 &amp;&amp; g &lt; 15 * 60 &amp;&amp; !done[i].brk;
+    if (open) {
+      took += g;
+      usual += done[i].secs;
+    }
+  }
+  return Math.min(2, Math.max(0.6, took / usual));
+}
+
+// events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
+function buildModel(index, events, riderQuery, now) {
+  const at = (e) =&gt; events[e.id] || {};
+  let lastDone = -1;
+  const done = [];
+  for (const e of index.events) {
+    if (!at(e).d) continue;
+    lastDone = e.pos;
+    done.push({ s: at(e).s, secs: e.secs, brk: e.brk });
+  }
+  // The meet is up to the first event after the last one with a result.
+  // Earlier events without a result were skipped, or are waiting on the judges.
+  const current = index.events[lastDone + 1] || null;
+  const lastAt = Math.max(0, ...done.map((x) =&gt; x.s || 0)) * 1000;
+  const started = lastDone &gt;= 0;
+  const running = started &amp;&amp; !!current &amp;&amp; now - lastAt &lt; PAUSED_MS;
+
+  const mine = index.events.filter((e) =&gt; at(e).r);
+  const next = mine.find((e) =&gt; e.pos &gt; lastDone) || null;
+  const awaiting = mine.filter((e) =&gt; e.pos &lt; lastDone &amp;&amp; !at(e).d).pop() || null;
+  const cats = mine.map((e) =&gt; (e.name.match(CAT_RE) || [])[1]).filter(Boolean);
+  const undrawn = index.events.some(
+    (e) =&gt; e.pos &gt; lastDone &amp;&amp; at(e).b &amp;&amp; cats.some((c) =&gt; e.name.toLowerCase().startsWith(c.toLowerCase() + " "))
+  );
+
+  const brief = (e) =&gt; e &amp;&amp; { no: e.no, name: e.name };
+  const model = {
+    meet: { short: index.short, base: index.base, dateMs: index.dateMs },
+    query: riderQuery,
+    updated: now,
+    rider: mine.length ? niceName(at(mine[0]).r.name) : null,
+    started,
+    running,
+    finished: !current,
+    current: brief(current),
+    next: brief(next),
+    awaiting: brief(awaiting),
+    undrawn,
+    // breaks: straight after the last result, and anywhere before the rider's race
+    breakNow: started &amp;&amp; !!current &amp;&amp; current.brk,
+    breakAhead: started &amp;&amp; !!next &amp;&amp; index.events.some((e) =&gt; e.brk &amp;&amp; e.pos &gt; lastDone &amp;&amp; e.pos &lt;= next.pos),
+    ahead: next ? next.pos - lastDone - 1 : null,
+    eta: null, // clock time
+    afterStart: null, // before racing starts: time from the first race, in ms
+  };
+
+  if (next &amp;&amp; model.ahead &gt; 0) {
+    const p = pace(done) * 1000;
+    const before = index.events.slice(lastDone + 1, next.pos).map((e) =&gt; e.secs * p);
+    const all = before.reduce((x, y) =&gt; x + y, 0);
+    if (!started) model.afterStart = all;
+    // If the race on now is overdue, the ones after it still need their time
+    else if (running) model.eta = Math.max(lastAt + all, now + all - before[0]);
+    // Long gap: the best guess is as if racing resumes now. Not overnight.
+    else if (now - lastAt &lt; STOPPED_MS) model.eta = now + all;
+  }
+  return model;
+}
+
+async function pool(items, size, fn) {
+  let i = 0;
+  const run = async () =&gt; {
+    while (i &lt; items.length) await fn(items[i++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, run));
+}
+
+// io: { json(url), text(url), load(name), save(name, obj) }
+async function getMeets(io, now, force) {
+  const cached = await io.load("meets");
+  if (!force &amp;&amp; cached &amp;&amp; now - cached.at &lt; MEETS_MS) return cached.list;
+  try {
+    const links = parseMeetLinks(await io.text(SITE + "/"));
+    const list = [];
+    await pool(links, BATCH, async (l) =&gt; {
+      try {
+        const idx = parseIndex(await io.json(l.base + "index.json"), l.base);
+        list.push({ title: l.title, base: l.base, short: idx.short, dateMs: idx.dateMs });
+      } catch (e) {
+        // not a carnival with an event index (e.g. a road race): skip
+      }
+    });
+    list.sort((a, b) =&gt; links.findIndex((l) =&gt; l.base === a.base) - links.findIndex((l) =&gt; l.base === b.base));
+    await io.save("meets", { at: now, list });
+    return list;
+  } catch (e) {
+    if (cached) return cached.list;
+    throw e;
+  }
+}
+
+function meetBase(s) {
+  s = clean(s);
+  if (/^https?:\/\//i.test(s)) return s.replace(/index\.html$/, "").replace(/\/?$/, "/");
+  if (/^\/archive\//.test(s)) return SITE + s.replace(/\/?$/, "/");
+  if (/^\d{4}\//.test(s)) return SITE + "/archive/" + s.replace(/\/?$/, "/");
+  return null;
+}
+
+function pickAuto(list, now) {
+  const d = new Date(now);
+  const today = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const dated = list.filter((m) =&gt; m.dateMs != null);
+  const on = dated.find((m) =&gt; m.dateMs === today);
+  if (on) return on;
+  const future = dated.filter((m) =&gt; m.dateMs &gt; today).sort((a, b) =&gt; a.dateMs - b.dateMs);
+  if (future.length) return future[0];
+  const past = dated.sort((a, b) =&gt; b.dateMs - a.dateMs);
+  return past[0] || list[0] || null;
+}
+
+async function resolveMeet(meet, io, now) {
+  const direct = meetBase(meet || "");
+  if (direct) return direct;
+  const list = await getMeets(io, now);
+  const q = norm(meet || "auto");
+  if (q &amp;&amp; q !== "auto") {
+    const hit = list.find(
+      (m) =&gt; norm(m.title).includes(q) || norm(m.short).includes(q) || m.base.toLowerCase().includes("/" + q + "/")
+    );
+    if (hit) return hit.base;
+    throw new Error('Race "' + meet + '" not found');
+  }
+  const pick = pickAuto(list, now);
+  if (!pick) throw new Error("No races found");
+  return pick.base;
+}
+
+// Stored files can be damaged or from another version: use them only if they fit
+const isObj = (o) =&gt; !!o &amp;&amp; typeof o === "object" &amp;&amp; !Array.isArray(o);
+
+const validRow = (r) =&gt; r === null || (isObj(r) &amp;&amp; typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =&gt;
+  isObj(c) &amp;&amp;
+  typeof c.fullAt === "number" &amp;&amp;
+  isObj(c.events) &amp;&amp;
+  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; Array.isArray(ce.r) &amp;&amp; ce.r.length === count &amp;&amp; ce.r.every(validRow));
+
+// one rider's summary
+const validModel = (m) =&gt;
+  isObj(m) &amp;&amp;
+  isObj(m.meet) &amp;&amp;
+  typeof m.query === "string" &amp;&amp;
+  typeof m.updated === "number" &amp;&amp;
+  typeof m.breakNow === "boolean" &amp;&amp;
+  (m.finished === true || isObj(m.current)) &amp;&amp;
+  (m.next === null || (isObj(m.next) &amp;&amp; typeof m.ahead === "number"));
+
+// every followed rider's summary
+const validAll = (t, count) =&gt;
+  isObj(t) &amp;&amp; isObj(t.meet) &amp;&amp; typeof t.updated === "number" &amp;&amp; Array.isArray(t.models) &amp;&amp; t.models.length === count &amp;&amp; t.models.every(validModel);
+
+const splitRiders = (str) =&gt; clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
+function readConfig(raw) {
+  const o = isObj(raw) ? raw : {};
+  const str = (v) =&gt; (typeof v === "string" ? clean(v) : "");
+  const meet = str(o.meet) || "auto";
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r &amp;&amp; !riders.some((x) =&gt; norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
+}
+
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
+  let cache = await io.load(key);
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
+  const index = parseIndex(await io.json(base + "index.json"), base);
+  const full = now - cache.fullAt &gt; FULL_SCAN_MS || !Object.keys(cache.events).length;
+  const fetched = {};
+  let failed = 0;
+
+  // Each new result moves the window along, so repeat until nothing is left
+  for (;;) {
+    let lastDone = -1;
+    for (const e of index.events) {
+      const ce = cache.events[e.id];
+      if (ce &amp;&amp; ce.d) lastDone = e.pos;
+    }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() =&gt; -1);
+    for (const e of index.events) {
+      const ce = cache.events[e.id];
+      if (!ce || ce.d || e.pos &lt;= lastDone) continue;
+      ce.r.forEach((row, k) =&gt; {
+        if (row &amp;&amp; nexts[k] &lt; 0) nexts[k] = e.pos;
+      });
+    }
+    const nextPos = Math.max(-1, ...nexts);
+    const todo = index.events.filter((e) =&gt; {
+      if (fetched[e.id]) return false;
+      const ce = cache.events[e.id];
+      if (!ce || full) return true;
+      if (ce.d) return false;
+      return ce.r.some(Boolean) || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
+    });
+    if (!todo.length) break;
+    await pool(todo, BATCH, async (e) =&gt; {
+      fetched[e.id] = true;
+      try {
+        const pe = parseEvent(await io.json(base + e.id + ".json"));
+        const rows = riders.map((q) =&gt; {
+          const row = pe.rows.find((r) =&gt; matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
+        // Keep the time a result first appeared: the site re-stamps old results
+        const was = cache.events[e.id];
+        const at = was &amp;&amp; was.d &amp;&amp; was.s ? was.s : pe.serial;
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
+      } catch (err) {
+        failed++;
+      }
+    });
+  }
+  // Nothing at all came back: treat as offline, not as fresh data
+  if (failed &amp;&amp; failed === Object.keys(fetched).length) throw new Error("Results could not be read");
+
+  const ids = {};
+  index.events.forEach((e) =&gt; (ids[e.id] = true));
+  for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
+  if (full &amp;&amp; !failed) cache.fullAt = now;
+  await io.save(key, cache);
+
+  const models = riders.map((q, k) =&gt; {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
+}
+
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
+  try {
+    const base = await resolveMeet(cfg.meet, io, now);
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
+  } catch (e) {
+    const old = await io.load(key);
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) =&gt; (m.stale = true));
+    return old;
+  }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
+}
+
+// All riders at a meet, for the picker
+async function listRiders(base, io) {
+  const index = parseIndex(await io.json(base + "index.json"), base);
+  const riders = {};
+  await pool(index.events, BATCH, async (e) =&gt; {
+    try {
+      const pe = parseEvent(await io.json(base + e.id + ".json"));
+      const m = e.name.match(CAT_RE);
+      for (const r of pe.rows) {
+        const k = norm(r.name);
+        if (!riders[k]) riders[k] = { name: niceName(r.name), no: r.no, club: r.club, cat: "" };
+        if (m &amp;&amp; !riders[k].cat) riders[k].cat = m[1];
+      }
+    } catch (err) {}
+  });
+  return Object.values(riders).sort((a, b) =&gt; a.name.localeCompare(b.name));
+}
+
+function parseParam(param, saved) {
+  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", riders: ((saved &amp;&amp; saved.riders) || []).slice() };
+  const p = clean(param);
+  if (!p) return cfg;
+  const i = p.lastIndexOf("|");
+  if (i &gt;= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
+  return cfg;
+}
+
+const clock = (ms) =&gt; {
+  const d = new Date(ms);
+  const h = d.getHours();
+  return (h % 12 || 12) + ":" + String(d.getMinutes()).padStart(2, "0") + (h &lt; 12 ? " AM" : " PM");
+};
+
+const dayMonth = (ms) =&gt; {
+  const m = MONTHS[new Date(ms).getMonth()];
+  return new Date(ms).getDate() + " " + m[0].toUpperCase() + m.slice(1);
+};
+
+// The words on the widget, shared by every size
+function words(m) {
+  const w = {
+    nowLabel: m.finished ? "MEET" : !m.started ? "FIRST UP" : m.breakNow ? "ON BREAK" : m.running ? "ON NOW" : "PAUSED AT",
+    now: m.finished ? "Done" : m.current.no,
+    nowName: m.finished ? "" : m.current.name,
+    next: "–",
+    away: m.undrawn ? "not drawn yet" : "all done",
+    time: "–",
+    timeNote: "",
+    detail: m.undrawn ? "Later start lists still to come" : "No more races listed",
+  };
+  if (m.next) {
+    w.next = m.next.no;
+    w.detail = m.next.name;
+    if (m.ahead &gt; 0) w.away = "in " + m.ahead + (m.ahead === 1 ? " race" : " races");
+    else w.away = m.breakNow ? "after break" : m.running ? "on now" : m.started ? "up next" : "first race";
+
+    if (m.ahead === 0 &amp;&amp; m.started) {
+      w.time = m.breakNow || !m.running ? "Next" : "Now";
+    } else if (m.eta) {
+      w.time = "~" + clock(m.eta);
+      w.timeNote = m.breakAhead ? "or later" : m.running ? "" : "if resuming";
+    } else if (!m.started &amp;&amp; m.meet.dateMs &gt; m.updated) {
+      w.time = dayMonth(m.meet.dateMs);
+      w.timeNote = "race day";
+    } else if (m.afterStart) {
+      w.time = "+" + Math.round(m.afterStart / 60000) + "m";
+      w.timeNote = "after start";
+    } else {
+      w.timeNote = m.started ? "meet paused" : "not started";
+    }
+  } else if (m.awaiting) {
+    w.detail = "Awaiting result: Ev " + m.awaiting.no + " " + m.awaiting.name;
+  }
+  return w;
+}
+
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) =&gt; (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) =&gt; ({ m, i }))
+    .sort((a, b) =&gt; rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) =&gt; x.m);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tasker side: storage in global variables, network, widget layout, setup
+// ---------------------------------------------------------------------------
+
+const TASK = "Race Now";
+const SETUP = "Race Now Setup";
+const WAIT_MS = 12000; // give up on one request after this
+
+function readVar(name) {
+  const v = global(name);
+  return typeof v === "string" &amp;&amp; v &amp;&amp; v !== "%" + name ? v : "";
+}
+
+// Each kind of record keeps only its latest key, so old meets don't pile up
+const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
+
+async function load(name) {
+  try {
+    const rec = JSON.parse(readVar(slot(name)));
+    return rec.key === name ? rec.value : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function save(name, value) {
+  setGlobal(slot(name), JSON.stringify({ key: name, value }));
+}
+
+async function viaFetch(url) {
+  const stop = new AbortController();
+  const timer = setTimeout(() =&gt; stop.abort(), WAIT_MS);
+  try {
+    const r = await fetch(url, { cache: "no-store", signal: stop.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Android's own curl. Requests made together share one connection.
+const MARK = "##race-now##";
+let queue = [];
+
+function flushQueue() {
+  const jobs = queue;
+  queue = [];
+  const urls = jobs.map((j) =&gt; "'" + j.url.replace(/'/g, "") + "'").join(" ");
+  const out = shell("curl -s --max-time 12 -w '" + MARK + "' " + urls, false, 30);
+  const parts = typeof out === "string" ? out.split(MARK) : [];
+  jobs.forEach((j, i) =&gt; (parts[i] &amp;&amp; parts[i].trim() ? j.ok(parts[i]) : j.fail(new Error("No connection"))));
+}
+
+function viaShell(url) {
+  return new Promise((ok, fail) =&gt; {
+    if (!queue.length) setTimeout(flushQueue, 0);
+    queue.push({ url, ok, fail });
+  });
+}
+
+// Use fetch. If it is refused but curl gets through, remember to use curl.
+let route = { shell: viaShell, fetch: viaFetch }[readVar("RNRoute")] || null;
+let choosing = null;
+
+async function chooseRoute() {
+  try {
+    await viaFetch(SITE + "/");
+    setGlobal("RNRoute", "fetch");
+    return viaFetch;
+  } catch (e) {
+    await viaShell(SITE + "/"); // throws when there is no connection at all
+    setGlobal("RNRoute", "shell");
+    return viaShell;
+  }
+}
+
+async function text(url) {
+  if (!route) route = await (choosing = choosing || chooseRoute());
+  return route(url);
+}
+
+const io = { load, save, text, json: async (url) =&gt; JSON.parse(await text(url)) };
+
+const settings = () =&gt; ({ meet: readVar("RNRace") || "auto", rider: clean(readVar("RNRider")) });
+
+// ----- widget layout -----
+
+const COL = { bg: "#0B0B0C", text: "#FFFFFF", dim: "#A8A8AE", accent: "#DFF24A" };
+const scale = Math.min(2, Math.max(0.5, parseFloat(readVar("RNScale")) || 1));
+
+const txt = (str, size, color, bold) =&gt; ({
+  type: "Text", text: String(str), textSize: Math.round(size * scale), color, bold: bold !== false, maxLines: 1,
+});
+const gap = (n) =&gt; (n ? { type: "Spacer", width: Math.round(n * scale) } : { type: "Spacer", isWeighted: true });
+
+function frame(children, task) {
+  return JSON.stringify({
+    type: "Column", fillMaxSize: true, useMaterialYouColors: false, backgroundColor: COL.bg, cornerRadius: 20,
+    paddingStart: 14, paddingEnd: 12, paddingTop: 9, paddingBottom: 9,
+    horizontalAlignment: "Start", verticalAlignment: "Center", task, children,
+  });
+}
+
+const message = (title, body, task) =&gt;
+  frame([txt(title, 16, COL.accent), Object.assign(txt(body, 13, COL.text, false), { maxLines: 4 })], task || SETUP);
+
+// Android widgets don't shrink text to fit, so pick the size from the length
+const fit = (str, sizes) =&gt; sizes[Math.min(sizes.length - 1, Math.max(0, String(str).length - 3))];
+
+function col(width, head, value, note, size, color) {
+  const [, main, ampm] = String(value).match(/^(.*?)(?: ([AP]M))?$/);
+  const big = [txt(main, size, color)];
+  if (ampm) big.push(gap(3), txt(ampm, 13, color));
+  const c = {
+    type: "Column", horizontalAlignment: "Start",
+    children: [
+      txt(head, 10, COL.dim),
+      { type: "Row", verticalAlignment: "Center", height: Math.round(40 * scale), children: big },
+      txt(note || " ", 14, color),
+    ],
+  };
+  if (width) c.width = Math.round(width * scale);
+  else c.isWeighted = true;
+  return c;
+}
+
+function layout(m) {
+  if (!m.rider) return message("Race Now", 'No rider matching "' + m.query + '" at ' + m.meet.short + " yet. Tap to choose a rider.");
+  const t = words(m);
+  const same = m.next &amp;&amp; m.ahead === 0;
+  const rows = [
+    {
+      type: "Row", fillMaxWidth: true, verticalAlignment: "Center",
+      children: [
+        Object.assign(txt(m.rider, 14, COL.text), { task: SETUP }), // tap the name to change rider
+        gap(),
+        txt((m.stale ? "Offline, as of " : "Updated ") + clock(m.updated), 10, m.stale ? COL.accent : COL.dim, false),
+      ],
+    },
+    gap(),
+    {
+      type: "Row", fillMaxWidth: true, verticalAlignment: "Top",
+      children: [
+        col(66, t.nowLabel, t.now, "", fit(t.now, [30, 24]), COL.text),
+        col(90, "NEXT RACE", t.next, t.away, fit(t.next, [30, 26]), COL.accent),
+        col(0, "EST. TIME", t.time, t.timeNote, t.time.length &gt; 8 ? 22 : 28, COL.text),
+      ],
+    },
+    gap(),
+  ];
+  if (t.nowName &amp;&amp; !same) rows.push(txt(t.now + "  " + t.nowName, 12, COL.text));
+  rows.push(txt(m.next ? t.next + "  " + t.detail : t.detail, 12, m.next ? COL.accent : COL.dim));
+  return frame(rows, TASK);
+}
+
+// Minutes until the timer should ask the site for new data
+function wait(m) {
+  if (m.running &amp;&amp; (m.next || m.undrawn)) return 5;
+  if (!m.started &amp;&amp; m.meet.dateMs &gt; m.updated) return 60;
+  return m.next || m.undrawn ? 15 : 60;
+}
+
+// ----- the tasks -----
+
+// Tasker stops a script after 50 seconds, so give up just before that and say why
+const inTime = (job) =&gt;
+  Promise.race([job, new Promise((_, no) =&gt; setTimeout(() =&gt; no(new Error("The connection is too slow")), 44000))]);
+
+const later = (msg) =&gt; "(" + msg + ")"; // a list entry that isn't a real choice
+const list = (names) =&gt; names.map((n) =&gt; n.replace(/,/g, " ")).join(",");
+
+const steps = {
+  // draw the widget. forced: a tap. Otherwise the timer, which only fetches when due.
+  async draw(forced) {
+    const cfg = settings();
+    if (!cfg.rider) return setLocal("rnlayout", message("Race Now", "Tap to choose a race and rider."));
+    const key = "model-" + hash(norm(cfg.meet) + "|" + norm(cfg.rider));
+    const now = Date.now();
+    let m = null;
+    if (!forced &amp;&amp; now &lt; (parseFloat(readVar("RNDue")) || 0)) {
+      m = await load(key);
+      if (!validModel(m)) m = null;
+    }
+    if (!m) {
+      try {
+        m = await inTime(loadModel(cfg, io, now));
+        setGlobal("RNDue", String(now + (m.stale ? 0 : wait(m) * 60000 - 60000)));
+      } catch (e) {
+        m = await load(key);
+        if (!validModel(m)) {
+          const why = "Could not load results: " + String(e.message || e) + ". Tap to try again.";
+          return setLocal("rnlayout", message("Race Now", why, TASK));
+        }
+        m.stale = true;
+      }
+    }
+    setLocal("rnlayout", layout(m));
+  },
+
+  async races() {
+    let names = ["Auto"];
+    try {
+      names = names.concat((await getMeets(io, Date.now(), true)).map((m) =&gt; m.title));
+    } catch (e) {
+      names = [later("No connection. Try again later")];
+    }
+    setLocal("rnraces", list(names));
+  },
+
+  async riders(picked) {
+    let names;
+    try {
+      const meets = await getMeets(io, Date.now());
+      const hit = meets.find((m) =&gt; list([m.title]) === picked);
+      if (picked !== "Auto" &amp;&amp; !hit) names = [later("No race chosen")];
+      else {
+        const meet = hit ? hit.base : "auto";
+        names = (await inTime(listRiders(await resolveMeet(meet, io, Date.now()), io))).map((r) =&gt; r.name);
+        if (!names.length) names = [later("Start lists are not published yet")];
+        else setLocal("rnrace", meet);
+      }
+    } catch (e) {
+      names = [later("Could not load riders. Try again later")];
+    }
+    setLocal("rnriders", list(names));
+  },
+
+  // Nothing is saved until a real rider is picked
+  // (after a cancel, Tasker still holds the choice from the race list)
+  async store(picked, race, riders) {
+    if (!picked || picked[0] === "(" || !race || !riders.split(",").includes(picked)) return;
+    setGlobal("RNRace", race);
+    setGlobal("RNRider", picked);
+    setGlobal("RNDue", "0");
+    flash("Race Now: following " + picked);
+  },
+};
+
+  try {
+    await steps.store(typeof ld_selected === "undefined" ? "" : String(ld_selected), typeof rnrace === "undefined" ? "" : String(rnrace), typeof rnriders === "undefined" ? "" : String(rnriders));
+  } catch (e) {
+    flash("Race Now: " + String(e.message || e));
+  }
+})().then(function () { exit(); }, function () { exit(); });</Str>
+			<Str sr="arg1" ve="3"/>
+			<Int sr="arg2" val="0"/>
+			<Int sr="arg3" val="50"/>
+		</Action>
+		<Action sr="act5" ve="7">
+			<code>130</code>
+			<Str sr="arg0" ve="3">Race Now</Str>
+			<Int sr="arg1" val="0"/>
+			<Str sr="arg2" ve="3"/>
+			<Str sr="arg3" ve="3"/>
+			<Str sr="arg4" ve="3"/>
+			<Int sr="arg5" val="0"/>
+			<Int sr="arg6" val="0"/>
+			<Str sr="arg7" ve="3"/>
+			<Int sr="arg8" val="0"/>
+			<Int sr="arg9" val="0"/>
+			<Int sr="arg10" val="0"/>
+		</Action>
+	</Task>
+	<Task sr="task902">
+		<cdate>1798416000000</cdate>
+		<edate>1798416000000</edate>
+		<id>902</id>
+		<nme>Race Now Timer</nme>
+		<pri>6</pri>
+		<Action sr="act0" ve="7">
+			<code>129</code>
+			<Str sr="arg0" ve="3">(async function () {
+// Race Now for Android (Tasker). Based on Race Day by justinkoke:
+// https://github.com/justinkoke/race-day-widget
+const SITE = "https://6-v.org";
+const FULL_SCAN_MS = 30 * 60 * 1000; // re-read every event this often
+const MEETS_MS = 3 * 60 * 60 * 1000; // re-read the race list this often
+const PAUSED_MS = 45 * 60 * 1000; // no result for this long = meet is paused
+const STOPPED_MS = 3 * 60 * 60 * 1000; // no result for this long = finished for the day
+const BATCH = 8; // parallel requests
+const LOOKAHEAD = 8; // events past the last result to check for new results
+
+// ---------------------------------------------------------------------------
+// Data: parsing and model (no Scriptable APIs in this section)
+// ---------------------------------------------------------------------------
+
+const clean = (s) =&gt;
+  s == null
+    ? ""
+    : String(s)
+        .replace(/[\u00a0\u2000-\u200a\u3000]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+const norm = (s) =&gt;
+  clean(s)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+
+function hash(s) {
+  let h = 5381;
+  for (let i = 0; i &lt; s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) &gt;&gt;&gt; 0;
+  return h.toString(36);
+}
+function splitName(raw) {
+  const s = clean(raw);
+  const m = s.match(/^(.*?)\s*\(([^()]*)\)$/);
+  return m ? { name: m[1], club: m[2] } : { name: s, club: "" };
+}
+
+// "Ava STONE" -&gt; "Ava Stone"
+function niceName(name) {
+  return name
+    .split(" ")
+    .map((w) =&gt;
+      w.length &gt; 1 &amp;&amp; w === w.toUpperCase()
+        ? w.toLowerCase().replace(/(^|[-'])(\p{L})/gu, (_, a, b) =&gt; a + b.toUpperCase())
+        : w
+    )
+    .join(" ");
+}
+
+function matchRider(rowName, query) {
+  const a = norm(rowName);
+  const q = norm(query);
+  if (!q) return false;
+  if (a === q) return true;
+  const have = a.split(" ");
+  return q.split(" ").every((t) =&gt; have.includes(t));
+}
+const CAT_RE =
+  /^((?:[MWU]\d{1,2}|Men|Women|Boys|Girls)(?:\s+Under\s+\d+)?(?:\s+[A-E]\s+Grade)?)\s+(.+)$/i;
+
+// Program lines that hold up racing for an unknown time
+const BREAK_RE = /break|lunch|dinner|presentation|program|warm-?\s?up/i;
+
+const MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+
+function parseDate(dateStr) {
+  const m = clean(dateStr).match(/(\d{1,2})\s+([A-Za-z]{3})[a-z]*\s+(\d{4})/);
+  if (!m) return null;
+  const mon = MONTHS.indexOf(m[2].toLowerCase());
+  if (mon &lt; 0) return null;
+  return new Date(parseInt(m[3], 10), mon, parseInt(m[1], 10)).getTime();
+}
+
+// Race links on the 6-v.org home page
+function parseMeetLinks(html) {
+  const out = [];
+  const re = /&lt;a href="(\/archive\/[^"]+\/)"[^&gt;]*&gt;([^&lt;]+)&lt;\/a&gt;/g;
+  let m;
+  while ((m = re.exec(html))) out.push({ title: clean(m[2]), base: SITE + m[1] });
+  return out;
+}
+
+// Usual seconds from one result to the next for a race listed as "8 Laps" or "600m".
+// Fitted to the result times of the December 2026 Shepparton carnival.
+function usualSecs(length) {
+  const m = clean(length).match(/^([\d.]+)\s*(laps?|m)\b/i);
+  const laps = !m ? 5 : /^m/i.test(m[2]) ? parseFloat(m[1]) / 400 : parseFloat(m[1]);
+  return 150 + 25 * Math.min(laps, 60);
+}
+
+function parseIndex(json, base) {
+  const rep = json.report || {};
+  const str = rep.strings || {};
+  const sec = Object.values(json.sections || {}).find((s) =&gt; s.type === "eventindex");
+  if (!sec) throw new Error("No event index");
+  const events = [];
+  let brk = false; // a break is listed between this event and the one before
+  for (const l of sec.lines || []) {
+    if (!Array.isArray(l)) continue;
+    if (!l[4]) {
+      if (events.length &amp;&amp; BREAK_RE.test(clean(l[2]))) brk = true;
+      continue;
+    }
+    events.push({ pos: events.length, no: clean(l[0]), name: clean(l[2]), id: l[4], brk, secs: usualSecs(l[3]) });
+    brk = false;
+  }
+  return {
+    base,
+    short: clean(rep.shortname) || clean(str.title),
+    title: clean(str.title),
+    dateMs: parseDate(str.datestr),
+    status: clean(rep.reportstatus) || (rep.provisional ? "provisional" : "final"),
+    events,
+  };
+}
+
+function parseEvent(json) {
+  const rows = [];
+  let done = false;
+  let blank = false;
+  for (const sec of Object.values(json.sections || {})) {
+    for (const l of sec.lines || []) {
+      if (!Array.isArray(l)) continue;
+      if (!clean(l[2])) {
+        blank = true; // start list not drawn yet
+        continue;
+      }
+      const rank = clean(l[0]);
+      if (rank) done = true;
+      rows.push(
+        Object.assign(splitName(l[2]), { rank, no: clean(l[1]), info: clean(l[3]), time: clean(l[4]) })
+      );
+    }
+    if (/\bResult$/i.test(clean(sec.subheading))) done = true;
+  }
+  if (!rows.length) blank = true;
+  return { done, blank, serial: parseFloat((json.report || {}).serialno) || 0, rows };
+}
+
+// How fast today is going against the usual times: 1 = as usual, 1.2 = 20% slower.
+// done: [{ s: result time, secs, brk }] in program order. Uses the latest 12 results,
+// leaves out breaks, and starts from "as usual" so it works from the first result.
+function pace(done) {
+  const START = 4 * 275; // counts as about four races run at the usual pace
+  let took = START;
+  let usual = START;
+  let open = false; // the last gap was counted, so results posted with it belong to it
+  for (let i = Math.max(1, done.length - 12); i &lt; done.length; i++) {
+    const g = done[i].s - done[i - 1].s;
+    if (g &gt;= 0 &amp;&amp; g &lt;= 20) {
+      if (open) usual += done[i].secs;
+      continue;
+    }
+    open = g &gt; 20 &amp;&amp; g &lt; 15 * 60 &amp;&amp; !done[i].brk;
+    if (open) {
+      took += g;
+      usual += done[i].secs;
+    }
+  }
+  return Math.min(2, Math.max(0.6, took / usual));
+}
+
+// events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
+function buildModel(index, events, riderQuery, now) {
+  const at = (e) =&gt; events[e.id] || {};
+  let lastDone = -1;
+  const done = [];
+  for (const e of index.events) {
+    if (!at(e).d) continue;
+    lastDone = e.pos;
+    done.push({ s: at(e).s, secs: e.secs, brk: e.brk });
+  }
+  // The meet is up to the first event after the last one with a result.
+  // Earlier events without a result were skipped, or are waiting on the judges.
+  const current = index.events[lastDone + 1] || null;
+  const lastAt = Math.max(0, ...done.map((x) =&gt; x.s || 0)) * 1000;
+  const started = lastDone &gt;= 0;
+  const running = started &amp;&amp; !!current &amp;&amp; now - lastAt &lt; PAUSED_MS;
+
+  const mine = index.events.filter((e) =&gt; at(e).r);
+  const next = mine.find((e) =&gt; e.pos &gt; lastDone) || null;
+  const awaiting = mine.filter((e) =&gt; e.pos &lt; lastDone &amp;&amp; !at(e).d).pop() || null;
+  const cats = mine.map((e) =&gt; (e.name.match(CAT_RE) || [])[1]).filter(Boolean);
+  const undrawn = index.events.some(
+    (e) =&gt; e.pos &gt; lastDone &amp;&amp; at(e).b &amp;&amp; cats.some((c) =&gt; e.name.toLowerCase().startsWith(c.toLowerCase() + " "))
+  );
+
+  const brief = (e) =&gt; e &amp;&amp; { no: e.no, name: e.name };
+  const model = {
+    meet: { short: index.short, base: index.base, dateMs: index.dateMs },
+    query: riderQuery,
+    updated: now,
+    rider: mine.length ? niceName(at(mine[0]).r.name) : null,
+    started,
+    running,
+    finished: !current,
+    current: brief(current),
+    next: brief(next),
+    awaiting: brief(awaiting),
+    undrawn,
+    // breaks: straight after the last result, and anywhere before the rider's race
+    breakNow: started &amp;&amp; !!current &amp;&amp; current.brk,
+    breakAhead: started &amp;&amp; !!next &amp;&amp; index.events.some((e) =&gt; e.brk &amp;&amp; e.pos &gt; lastDone &amp;&amp; e.pos &lt;= next.pos),
+    ahead: next ? next.pos - lastDone - 1 : null,
+    eta: null, // clock time
+    afterStart: null, // before racing starts: time from the first race, in ms
+  };
+
+  if (next &amp;&amp; model.ahead &gt; 0) {
+    const p = pace(done) * 1000;
+    const before = index.events.slice(lastDone + 1, next.pos).map((e) =&gt; e.secs * p);
+    const all = before.reduce((x, y) =&gt; x + y, 0);
+    if (!started) model.afterStart = all;
+    // If the race on now is overdue, the ones after it still need their time
+    else if (running) model.eta = Math.max(lastAt + all, now + all - before[0]);
+    // Long gap: the best guess is as if racing resumes now. Not overnight.
+    else if (now - lastAt &lt; STOPPED_MS) model.eta = now + all;
+  }
+  return model;
+}
+
+async function pool(items, size, fn) {
+  let i = 0;
+  const run = async () =&gt; {
+    while (i &lt; items.length) await fn(items[i++]);
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, run));
+}
+
+// io: { json(url), text(url), load(name), save(name, obj) }
+async function getMeets(io, now, force) {
+  const cached = await io.load("meets");
+  if (!force &amp;&amp; cached &amp;&amp; now - cached.at &lt; MEETS_MS) return cached.list;
+  try {
+    const links = parseMeetLinks(await io.text(SITE + "/"));
+    const list = [];
+    await pool(links, BATCH, async (l) =&gt; {
+      try {
+        const idx = parseIndex(await io.json(l.base + "index.json"), l.base);
+        list.push({ title: l.title, base: l.base, short: idx.short, dateMs: idx.dateMs });
+      } catch (e) {
+        // not a carnival with an event index (e.g. a road race): skip
+      }
+    });
+    list.sort((a, b) =&gt; links.findIndex((l) =&gt; l.base === a.base) - links.findIndex((l) =&gt; l.base === b.base));
+    await io.save("meets", { at: now, list });
+    return list;
+  } catch (e) {
+    if (cached) return cached.list;
+    throw e;
+  }
+}
+
+function meetBase(s) {
+  s = clean(s);
+  if (/^https?:\/\//i.test(s)) return s.replace(/index\.html$/, "").replace(/\/?$/, "/");
+  if (/^\/archive\//.test(s)) return SITE + s.replace(/\/?$/, "/");
+  if (/^\d{4}\//.test(s)) return SITE + "/archive/" + s.replace(/\/?$/, "/");
+  return null;
+}
+
+function pickAuto(list, now) {
+  const d = new Date(now);
+  const today = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const dated = list.filter((m) =&gt; m.dateMs != null);
+  const on = dated.find((m) =&gt; m.dateMs === today);
+  if (on) return on;
+  const future = dated.filter((m) =&gt; m.dateMs &gt; today).sort((a, b) =&gt; a.dateMs - b.dateMs);
+  if (future.length) return future[0];
+  const past = dated.sort((a, b) =&gt; b.dateMs - a.dateMs);
+  return past[0] || list[0] || null;
+}
+
+async function resolveMeet(meet, io, now) {
+  const direct = meetBase(meet || "");
+  if (direct) return direct;
+  const list = await getMeets(io, now);
+  const q = norm(meet || "auto");
+  if (q &amp;&amp; q !== "auto") {
+    const hit = list.find(
+      (m) =&gt; norm(m.title).includes(q) || norm(m.short).includes(q) || m.base.toLowerCase().includes("/" + q + "/")
+    );
+    if (hit) return hit.base;
+    throw new Error('Race "' + meet + '" not found');
+  }
+  const pick = pickAuto(list, now);
+  if (!pick) throw new Error("No races found");
+  return pick.base;
+}
+
+// Stored files can be damaged or from another version: use them only if they fit
+const isObj = (o) =&gt; !!o &amp;&amp; typeof o === "object" &amp;&amp; !Array.isArray(o);
+
+const validRow = (r) =&gt; r === null || (isObj(r) &amp;&amp; typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =&gt;
+  isObj(c) &amp;&amp;
+  typeof c.fullAt === "number" &amp;&amp;
+  isObj(c.events) &amp;&amp;
+  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; Array.isArray(ce.r) &amp;&amp; ce.r.length === count &amp;&amp; ce.r.every(validRow));
+
+// one rider's summary
+const validModel = (m) =&gt;
+  isObj(m) &amp;&amp;
+  isObj(m.meet) &amp;&amp;
+  typeof m.query === "string" &amp;&amp;
+  typeof m.updated === "number" &amp;&amp;
+  typeof m.breakNow === "boolean" &amp;&amp;
+  (m.finished === true || isObj(m.current)) &amp;&amp;
+  (m.next === null || (isObj(m.next) &amp;&amp; typeof m.ahead === "number"));
+
+// every followed rider's summary
+const validAll = (t, count) =&gt;
+  isObj(t) &amp;&amp; isObj(t.meet) &amp;&amp; typeof t.updated === "number" &amp;&amp; Array.isArray(t.models) &amp;&amp; t.models.length === count &amp;&amp; t.models.every(validModel);
+
+const splitRiders = (str) =&gt; clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
+function readConfig(raw) {
+  const o = isObj(raw) ? raw : {};
+  const str = (v) =&gt; (typeof v === "string" ? clean(v) : "");
+  const meet = str(o.meet) || "auto";
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r &amp;&amp; !riders.some((x) =&gt; norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
+}
+
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
+  let cache = await io.load(key);
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
+  const index = parseIndex(await io.json(base + "index.json"), base);
+  const full = now - cache.fullAt &gt; FULL_SCAN_MS || !Object.keys(cache.events).length;
+  const fetched = {};
+  let failed = 0;
+
+  // Each new result moves the window along, so repeat until nothing is left
+  for (;;) {
+    let lastDone = -1;
+    for (const e of index.events) {
+      const ce = cache.events[e.id];
+      if (ce &amp;&amp; ce.d) lastDone = e.pos;
+    }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() =&gt; -1);
+    for (const e of index.events) {
+      const ce = cache.events[e.id];
+      if (!ce || ce.d || e.pos &lt;= lastDone) continue;
+      ce.r.forEach((row, k) =&gt; {
+        if (row &amp;&amp; nexts[k] &lt; 0) nexts[k] = e.pos;
+      });
+    }
+    const nextPos = Math.max(-1, ...nexts);
+    const todo = index.events.filter((e) =&gt; {
+      if (fetched[e.id]) return false;
+      const ce = cache.events[e.id];
+      if (!ce || full) return true;
+      if (ce.d) return false;
+      return ce.r.some(Boolean) || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
+    });
+    if (!todo.length) break;
+    await pool(todo, BATCH, async (e) =&gt; {
+      fetched[e.id] = true;
+      try {
+        const pe = parseEvent(await io.json(base + e.id + ".json"));
+        const rows = riders.map((q) =&gt; {
+          const row = pe.rows.find((r) =&gt; matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
+        // Keep the time a result first appeared: the site re-stamps old results
+        const was = cache.events[e.id];
+        const at = was &amp;&amp; was.d &amp;&amp; was.s ? was.s : pe.serial;
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
+      } catch (err) {
+        failed++;
+      }
+    });
+  }
+  // Nothing at all came back: treat as offline, not as fresh data
+  if (failed &amp;&amp; failed === Object.keys(fetched).length) throw new Error("Results could not be read");
+
+  const ids = {};
+  index.events.forEach((e) =&gt; (ids[e.id] = true));
+  for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
+  if (full &amp;&amp; !failed) cache.fullAt = now;
+  await io.save(key, cache);
+
+  const models = riders.map((q, k) =&gt; {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
+}
+
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
+  try {
+    const base = await resolveMeet(cfg.meet, io, now);
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
+  } catch (e) {
+    const old = await io.load(key);
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) =&gt; (m.stale = true));
+    return old;
+  }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
+}
+
+// All riders at a meet, for the picker
+async function listRiders(base, io) {
+  const index = parseIndex(await io.json(base + "index.json"), base);
+  const riders = {};
+  await pool(index.events, BATCH, async (e) =&gt; {
+    try {
+      const pe = parseEvent(await io.json(base + e.id + ".json"));
+      const m = e.name.match(CAT_RE);
+      for (const r of pe.rows) {
+        const k = norm(r.name);
+        if (!riders[k]) riders[k] = { name: niceName(r.name), no: r.no, club: r.club, cat: "" };
+        if (m &amp;&amp; !riders[k].cat) riders[k].cat = m[1];
+      }
+    } catch (err) {}
+  });
+  return Object.values(riders).sort((a, b) =&gt; a.name.localeCompare(b.name));
+}
+
+function parseParam(param, saved) {
+  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", riders: ((saved &amp;&amp; saved.riders) || []).slice() };
+  const p = clean(param);
+  if (!p) return cfg;
+  const i = p.lastIndexOf("|");
+  if (i &gt;= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
+  return cfg;
+}
+
+const clock = (ms) =&gt; {
+  const d = new Date(ms);
+  const h = d.getHours();
+  return (h % 12 || 12) + ":" + String(d.getMinutes()).padStart(2, "0") + (h &lt; 12 ? " AM" : " PM");
+};
+
+const dayMonth = (ms) =&gt; {
+  const m = MONTHS[new Date(ms).getMonth()];
+  return new Date(ms).getDate() + " " + m[0].toUpperCase() + m.slice(1);
+};
+
+// The words on the widget, shared by every size
+function words(m) {
+  const w = {
+    nowLabel: m.finished ? "MEET" : !m.started ? "FIRST UP" : m.breakNow ? "ON BREAK" : m.running ? "ON NOW" : "PAUSED AT",
+    now: m.finished ? "Done" : m.current.no,
+    nowName: m.finished ? "" : m.current.name,
+    next: "–",
+    away: m.undrawn ? "not drawn yet" : "all done",
+    time: "–",
+    timeNote: "",
+    detail: m.undrawn ? "Later start lists still to come" : "No more races listed",
+  };
+  if (m.next) {
+    w.next = m.next.no;
+    w.detail = m.next.name;
+    if (m.ahead &gt; 0) w.away = "in " + m.ahead + (m.ahead === 1 ? " race" : " races");
+    else w.away = m.breakNow ? "after break" : m.running ? "on now" : m.started ? "up next" : "first race";
+
+    if (m.ahead === 0 &amp;&amp; m.started) {
+      w.time = m.breakNow || !m.running ? "Next" : "Now";
+    } else if (m.eta) {
+      w.time = "~" + clock(m.eta);
+      w.timeNote = m.breakAhead ? "or later" : m.running ? "" : "if resuming";
+    } else if (!m.started &amp;&amp; m.meet.dateMs &gt; m.updated) {
+      w.time = dayMonth(m.meet.dateMs);
+      w.timeNote = "race day";
+    } else if (m.afterStart) {
+      w.time = "+" + Math.round(m.afterStart / 60000) + "m";
+      w.timeNote = "after start";
+    } else {
+      w.timeNote = m.started ? "meet paused" : "not started";
+    }
+  } else if (m.awaiting) {
+    w.detail = "Awaiting result: Ev " + m.awaiting.no + " " + m.awaiting.name;
+  }
+  return w;
+}
+
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) =&gt; (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) =&gt; ({ m, i }))
+    .sort((a, b) =&gt; rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) =&gt; x.m);
+}
+
+
+// ---------------------------------------------------------------------------
+// Tasker side: storage in global variables, network, widget layout, setup
+// ---------------------------------------------------------------------------
+
+const TASK = "Race Now";
+const SETUP = "Race Now Setup";
+const WAIT_MS = 12000; // give up on one request after this
+
+function readVar(name) {
+  const v = global(name);
+  return typeof v === "string" &amp;&amp; v &amp;&amp; v !== "%" + name ? v : "";
+}
+
+// Each kind of record keeps only its latest key, so old meets don't pile up
+const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
+
+async function load(name) {
+  try {
+    const rec = JSON.parse(readVar(slot(name)));
+    return rec.key === name ? rec.value : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function save(name, value) {
+  setGlobal(slot(name), JSON.stringify({ key: name, value }));
+}
+
+async function viaFetch(url) {
+  const stop = new AbortController();
+  const timer = setTimeout(() =&gt; stop.abort(), WAIT_MS);
+  try {
+    const r = await fetch(url, { cache: "no-store", signal: stop.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Android's own curl. Requests made together share one connection.
+const MARK = "##race-now##";
+let queue = [];
+
+function flushQueue() {
+  const jobs = queue;
+  queue = [];
+  const urls = jobs.map((j) =&gt; "'" + j.url.replace(/'/g, "") + "'").join(" ");
+  const out = shell("curl -s --max-time 12 -w '" + MARK + "' " + urls, false, 30);
+  const parts = typeof out === "string" ? out.split(MARK) : [];
+  jobs.forEach((j, i) =&gt; (parts[i] &amp;&amp; parts[i].trim() ? j.ok(parts[i]) : j.fail(new Error("No connection"))));
+}
+
+function viaShell(url) {
+  return new Promise((ok, fail) =&gt; {
+    if (!queue.length) setTimeout(flushQueue, 0);
+    queue.push({ url, ok, fail });
+  });
+}
+
+// Use fetch. If it is refused but curl gets through, remember to use curl.
+let route = { shell: viaShell, fetch: viaFetch }[readVar("RNRoute")] || null;
+let choosing = null;
+
+async function chooseRoute() {
+  try {
+    await viaFetch(SITE + "/");
+    setGlobal("RNRoute", "fetch");
+    return viaFetch;
+  } catch (e) {
+    await viaShell(SITE + "/"); // throws when there is no connection at all
+    setGlobal("RNRoute", "shell");
+    return viaShell;
+  }
+}
+
+async function text(url) {
+  if (!route) route = await (choosing = choosing || chooseRoute());
+  return route(url);
+}
+
+const io = { load, save, text, json: async (url) =&gt; JSON.parse(await text(url)) };
+
+const settings = () =&gt; ({ meet: readVar("RNRace") || "auto", rider: clean(readVar("RNRider")) });
+
+// ----- widget layout -----
+
+const COL = { bg: "#0B0B0C", text: "#FFFFFF", dim: "#A8A8AE", accent: "#DFF24A" };
+const scale = Math.min(2, Math.max(0.5, parseFloat(readVar("RNScale")) || 1));
+
+const txt = (str, size, color, bold) =&gt; ({
+  type: "Text", text: String(str), textSize: Math.round(size * scale), color, bold: bold !== false, maxLines: 1,
+});
+const gap = (n) =&gt; (n ? { type: "Spacer", width: Math.round(n * scale) } : { type: "Spacer", isWeighted: true });
+
+function frame(children, task) {
+  return JSON.stringify({
+    type: "Column", fillMaxSize: true, useMaterialYouColors: false, backgroundColor: COL.bg, cornerRadius: 20,
+    paddingStart: 14, paddingEnd: 12, paddingTop: 9, paddingBottom: 9,
+    horizontalAlignment: "Start", verticalAlignment: "Center", task, children,
+  });
+}
+
+const message = (title, body, task) =&gt;
+  frame([txt(title, 16, COL.accent), Object.assign(txt(body, 13, COL.text, false), { maxLines: 4 })], task || SETUP);
+
+// Android widgets don't shrink text to fit, so pick the size from the length
+const fit = (str, sizes) =&gt; sizes[Math.min(sizes.length - 1, Math.max(0, String(str).length - 3))];
+
+function col(width, head, value, note, size, color) {
+  const [, main, ampm] = String(value).match(/^(.*?)(?: ([AP]M))?$/);
+  const big = [txt(main, size, color)];
+  if (ampm) big.push(gap(3), txt(ampm, 13, color));
+  const c = {
+    type: "Column", horizontalAlignment: "Start",
+    children: [
+      txt(head, 10, COL.dim),
+      { type: "Row", verticalAlignment: "Center", height: Math.round(40 * scale), children: big },
+      txt(note || " ", 14, color),
+    ],
+  };
+  if (width) c.width = Math.round(width * scale);
+  else c.isWeighted = true;
+  return c;
+}
+
+function layout(m) {
+  if (!m.rider) return message("Race Now", 'No rider matching "' + m.query + '" at ' + m.meet.short + " yet. Tap to choose a rider.");
+  const t = words(m);
+  const same = m.next &amp;&amp; m.ahead === 0;
+  const rows = [
+    {
+      type: "Row", fillMaxWidth: true, verticalAlignment: "Center",
+      children: [
+        Object.assign(txt(m.rider, 14, COL.text), { task: SETUP }), // tap the name to change rider
+        gap(),
+        txt((m.stale ? "Offline, as of " : "Updated ") + clock(m.updated), 10, m.stale ? COL.accent : COL.dim, false),
+      ],
+    },
+    gap(),
+    {
+      type: "Row", fillMaxWidth: true, verticalAlignment: "Top",
+      children: [
+        col(66, t.nowLabel, t.now, "", fit(t.now, [30, 24]), COL.text),
+        col(90, "NEXT RACE", t.next, t.away, fit(t.next, [30, 26]), COL.accent),
+        col(0, "EST. TIME", t.time, t.timeNote, t.time.length &gt; 8 ? 22 : 28, COL.text),
+      ],
+    },
+    gap(),
+  ];
+  if (t.nowName &amp;&amp; !same) rows.push(txt(t.now + "  " + t.nowName, 12, COL.text));
+  rows.push(txt(m.next ? t.next + "  " + t.detail : t.detail, 12, m.next ? COL.accent : COL.dim));
+  return frame(rows, TASK);
+}
+
+// Minutes until the timer should ask the site for new data
+function wait(m) {
+  if (m.running &amp;&amp; (m.next || m.undrawn)) return 5;
+  if (!m.started &amp;&amp; m.meet.dateMs &gt; m.updated) return 60;
+  return m.next || m.undrawn ? 15 : 60;
+}
+
+// ----- the tasks -----
+
+// Tasker stops a script after 50 seconds, so give up just before that and say why
+const inTime = (job) =&gt;
+  Promise.race([job, new Promise((_, no) =&gt; setTimeout(() =&gt; no(new Error("The connection is too slow")), 44000))]);
+
+const later = (msg) =&gt; "(" + msg + ")"; // a list entry that isn't a real choice
+const list = (names) =&gt; names.map((n) =&gt; n.replace(/,/g, " ")).join(",");
+
+const steps = {
+  // draw the widget. forced: a tap. Otherwise the timer, which only fetches when due.
+  async draw(forced) {
+    const cfg = settings();
+    if (!cfg.rider) return setLocal("rnlayout", message("Race Now", "Tap to choose a race and rider."));
+    const key = "model-" + hash(norm(cfg.meet) + "|" + norm(cfg.rider));
+    const now = Date.now();
+    let m = null;
+    if (!forced &amp;&amp; now &lt; (parseFloat(readVar("RNDue")) || 0)) {
+      m = await load(key);
+      if (!validModel(m)) m = null;
+    }
+    if (!m) {
+      try {
+        m = await inTime(loadModel(cfg, io, now));
+        setGlobal("RNDue", String(now + (m.stale ? 0 : wait(m) * 60000 - 60000)));
+      } catch (e) {
+        m = await load(key);
+        if (!validModel(m)) {
+          const why = "Could not load results: " + String(e.message || e) + ". Tap to try again.";
+          return setLocal("rnlayout", message("Race Now", why, TASK));
+        }
+        m.stale = true;
+      }
+    }
+    setLocal("rnlayout", layout(m));
+  },
+
+  async races() {
+    let names = ["Auto"];
+    try {
+      names = names.concat((await getMeets(io, Date.now(), true)).map((m) =&gt; m.title));
+    } catch (e) {
+      names = [later("No connection. Try again later")];
+    }
+    setLocal("rnraces", list(names));
+  },
+
+  async riders(picked) {
+    let names;
+    try {
+      const meets = await getMeets(io, Date.now());
+      const hit = meets.find((m) =&gt; list([m.title]) === picked);
+      if (picked !== "Auto" &amp;&amp; !hit) names = [later("No race chosen")];
+      else {
+        const meet = hit ? hit.base : "auto";
+        names = (await inTime(listRiders(await resolveMeet(meet, io, Date.now()), io))).map((r) =&gt; r.name);
+        if (!names.length) names = [later("Start lists are not published yet")];
+        else setLocal("rnrace", meet);
+      }
+    } catch (e) {
+      names = [later("Could not load riders. Try again later")];
+    }
+    setLocal("rnriders", list(names));
+  },
+
+  // Nothing is saved until a real rider is picked
+  // (after a cancel, Tasker still holds the choice from the race list)
+  async store(picked, race, riders) {
+    if (!picked || picked[0] === "(" || !race || !riders.split(",").includes(picked)) return;
+    setGlobal("RNRace", race);
+    setGlobal("RNRider", picked);
+    setGlobal("RNDue", "0");
+    flash("Race Now: following " + picked);
+  },
+};
+
+  try {
+    await steps.draw(false);
+  } catch (e) {
+    flash("Race Now: " + String(e.message || e));
+  }
+})().then(function () { exit(); }, function () { exit(); });</Str>
+			<Str sr="arg1" ve="3"/>
+			<Int sr="arg2" val="0"/>
+			<Int sr="arg3" val="50"/>
+		</Action>
+		<Action sr="act1" ve="7">
+			<code>461</code>
+			<se>false</se>
+			<Bundle sr="arg0">
+				<Vals sr="val">
+					<net.dinglisch.android.tasker.RELEVANT_VARIABLES>&lt;StringArray sr=""/&gt;</net.dinglisch.android.tasker.RELEVANT_VARIABLES>
+					<net.dinglisch.android.tasker.RELEVANT_VARIABLES-type>[Ljava.lang.String;</net.dinglisch.android.tasker.RELEVANT_VARIABLES-type>
+				</Vals>
+			</Bundle>
+			<Str sr="arg1" ve="3">Race Now</Str>
+			<Str sr="arg2" ve="3">Custom</Str>
+			<Str sr="arg3" ve="3"/>
+			<Str sr="arg4" ve="3"/>
+			<Str sr="arg5" ve="3"/>
+			<Str sr="arg6" ve="3"/>
+			<Str sr="arg7" ve="3"/>
+			<Str sr="arg8" ve="3"/>
+			<Str sr="arg9" ve="3"/>
+			<Str sr="arg10" ve="3"/>
+			<Str sr="arg11" ve="3"/>
+			<Str sr="arg12" ve="3"/>
+			<Str sr="arg13" ve="3">%rnlayout</Str>
+			<Int sr="arg14" val="0"/>
+			<Str sr="arg15" ve="3"/>
+			<Int sr="arg16" val="0"/>
+		</Action>
+	</Task>
+</TaskerData>
