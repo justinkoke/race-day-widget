@@ -324,12 +324,16 @@ async function resolveMeet(meet, io, now) {
 // Stored files can be damaged or from another version: use them only if they fit
 const isObj = (o) =&gt; !!o &amp;&amp; typeof o === "object" &amp;&amp; !Array.isArray(o);
 
-const validCache = (c) =&gt;
+const validRow = (r) =&gt; r === null || (isObj(r) &amp;&amp; typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =&gt;
   isObj(c) &amp;&amp;
   typeof c.fullAt === "number" &amp;&amp;
   isObj(c.events) &amp;&amp;
-  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; (ce.r === null || (isObj(ce.r) &amp;&amp; typeof ce.r.name === "string")));
+  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; Array.isArray(ce.r) &amp;&amp; ce.r.length === count &amp;&amp; ce.r.every(validRow));
 
+// one rider's summary
 const validModel = (m) =&gt;
   isObj(m) &amp;&amp;
   isObj(m.meet) &amp;&amp;
@@ -339,18 +343,29 @@ const validModel = (m) =&gt;
   (m.finished === true || isObj(m.current)) &amp;&amp;
   (m.next === null || (isObj(m.next) &amp;&amp; typeof m.ahead === "number"));
 
+// every followed rider's summary
+const validAll = (t, count) =&gt;
+  isObj(t) &amp;&amp; isObj(t.meet) &amp;&amp; typeof t.updated === "number" &amp;&amp; Array.isArray(t.models) &amp;&amp; t.models.length === count &amp;&amp; t.models.every(validModel);
+
+const splitRiders = (str) =&gt; clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
 function readConfig(raw) {
   const o = isObj(raw) ? raw : {};
   const str = (v) =&gt; (typeof v === "string" ? clean(v) : "");
   const meet = str(o.meet) || "auto";
-  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, rider: str(o.rider) };
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r &amp;&amp; !riders.some((x) =&gt; norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
 }
 
-// cache.events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
-async function syncRider(base, rider, io, now) {
-  const key = "ev-" + hash(base + "|" + norm(rider));
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
   let cache = await io.load(key);
-  if (!validCache(cache)) cache = { fullAt: 0, events: {} };
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
   const index = parseIndex(await io.json(base + "index.json"), base);
   const full = now - cache.fullAt &gt; FULL_SCAN_MS || !Object.keys(cache.events).length;
   const fetched = {};
@@ -359,32 +374,40 @@ async function syncRider(base, rider, io, now) {
   // Each new result moves the window along, so repeat until nothing is left
   for (;;) {
     let lastDone = -1;
-    let nextPos = -1;
     for (const e of index.events) {
       const ce = cache.events[e.id];
       if (ce &amp;&amp; ce.d) lastDone = e.pos;
     }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() =&gt; -1);
     for (const e of index.events) {
       const ce = cache.events[e.id];
-      if (nextPos &lt; 0 &amp;&amp; ce &amp;&amp; ce.r &amp;&amp; !ce.d &amp;&amp; e.pos &gt; lastDone) nextPos = e.pos;
+      if (!ce || ce.d || e.pos &lt;= lastDone) continue;
+      ce.r.forEach((row, k) =&gt; {
+        if (row &amp;&amp; nexts[k] &lt; 0) nexts[k] = e.pos;
+      });
     }
+    const nextPos = Math.max(-1, ...nexts);
     const todo = index.events.filter((e) =&gt; {
       if (fetched[e.id]) return false;
       const ce = cache.events[e.id];
       if (!ce || full) return true;
       if (ce.d) return false;
-      return ce.r || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
+      return ce.r.some(Boolean) || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
     });
     if (!todo.length) break;
     await pool(todo, BATCH, async (e) =&gt; {
       fetched[e.id] = true;
       try {
         const pe = parseEvent(await io.json(base + e.id + ".json"));
-        const row = pe.rows.find((r) =&gt; matchRider(r.name, rider)) || null;
+        const rows = riders.map((q) =&gt; {
+          const row = pe.rows.find((r) =&gt; matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
         // Keep the time a result first appeared: the site re-stamps old results
         const was = cache.events[e.id];
         const at = was &amp;&amp; was.d &amp;&amp; was.s ? was.s : pe.serial;
-        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: row &amp;&amp; { name: row.name } };
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
       } catch (err) {
         failed++;
       }
@@ -398,22 +421,43 @@ async function syncRider(base, rider, io, now) {
   for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
   if (full &amp;&amp; !failed) cache.fullAt = now;
   await io.save(key, cache);
-  return buildModel(index, cache.events, rider, now);
+
+  const models = riders.map((q, k) =&gt; {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
 }
 
-// Everything the widget needs. Falls back to the last good copy when offline.
-async function loadModel(cfg, io, now) {
-  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
   try {
     const base = await resolveMeet(cfg.meet, io, now);
-    const model = await syncRider(base, cfg.rider, io, now);
-    await io.save(key, model);
-    return model;
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
   } catch (e) {
     const old = await io.load(key);
-    if (validModel(old)) return Object.assign(old, { stale: true });
-    throw e;
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) =&gt; (m.stale = true));
+    return old;
   }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
 }
 
 // All riders at a meet, for the picker
@@ -435,13 +479,13 @@ async function listRiders(base, io) {
 }
 
 function parseParam(param, saved) {
-  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", rider: (saved &amp;&amp; saved.rider) || "" };
+  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", riders: ((saved &amp;&amp; saved.riders) || []).slice() };
   const p = clean(param);
   if (!p) return cfg;
   const i = p.lastIndexOf("|");
   if (i &gt;= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
-  const rider = clean(p.slice(i + 1));
-  if (rider) cfg.rider = rider;
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
   return cfg;
 }
 
@@ -494,6 +538,15 @@ function words(m) {
   return w;
 }
 
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) =&gt; (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) =&gt; ({ m, i }))
+    .sort((a, b) =&gt; rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) =&gt; x.m);
+}
+
 
 // ---------------------------------------------------------------------------
 // Tasker side: storage in global variables, network, widget layout, setup
@@ -509,7 +562,7 @@ function readVar(name) {
 }
 
 // Each kind of record keeps only its latest key, so old meets don't pile up
-const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", meets: "Meets" }[name.split("-")[0]];
+const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
 
 async function load(name) {
   try {
@@ -1075,12 +1128,16 @@ async function resolveMeet(meet, io, now) {
 // Stored files can be damaged or from another version: use them only if they fit
 const isObj = (o) =&gt; !!o &amp;&amp; typeof o === "object" &amp;&amp; !Array.isArray(o);
 
-const validCache = (c) =&gt;
+const validRow = (r) =&gt; r === null || (isObj(r) &amp;&amp; typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =&gt;
   isObj(c) &amp;&amp;
   typeof c.fullAt === "number" &amp;&amp;
   isObj(c.events) &amp;&amp;
-  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; (ce.r === null || (isObj(ce.r) &amp;&amp; typeof ce.r.name === "string")));
+  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; Array.isArray(ce.r) &amp;&amp; ce.r.length === count &amp;&amp; ce.r.every(validRow));
 
+// one rider's summary
 const validModel = (m) =&gt;
   isObj(m) &amp;&amp;
   isObj(m.meet) &amp;&amp;
@@ -1090,18 +1147,29 @@ const validModel = (m) =&gt;
   (m.finished === true || isObj(m.current)) &amp;&amp;
   (m.next === null || (isObj(m.next) &amp;&amp; typeof m.ahead === "number"));
 
+// every followed rider's summary
+const validAll = (t, count) =&gt;
+  isObj(t) &amp;&amp; isObj(t.meet) &amp;&amp; typeof t.updated === "number" &amp;&amp; Array.isArray(t.models) &amp;&amp; t.models.length === count &amp;&amp; t.models.every(validModel);
+
+const splitRiders = (str) =&gt; clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
 function readConfig(raw) {
   const o = isObj(raw) ? raw : {};
   const str = (v) =&gt; (typeof v === "string" ? clean(v) : "");
   const meet = str(o.meet) || "auto";
-  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, rider: str(o.rider) };
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r &amp;&amp; !riders.some((x) =&gt; norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
 }
 
-// cache.events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
-async function syncRider(base, rider, io, now) {
-  const key = "ev-" + hash(base + "|" + norm(rider));
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
   let cache = await io.load(key);
-  if (!validCache(cache)) cache = { fullAt: 0, events: {} };
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
   const index = parseIndex(await io.json(base + "index.json"), base);
   const full = now - cache.fullAt &gt; FULL_SCAN_MS || !Object.keys(cache.events).length;
   const fetched = {};
@@ -1110,32 +1178,40 @@ async function syncRider(base, rider, io, now) {
   // Each new result moves the window along, so repeat until nothing is left
   for (;;) {
     let lastDone = -1;
-    let nextPos = -1;
     for (const e of index.events) {
       const ce = cache.events[e.id];
       if (ce &amp;&amp; ce.d) lastDone = e.pos;
     }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() =&gt; -1);
     for (const e of index.events) {
       const ce = cache.events[e.id];
-      if (nextPos &lt; 0 &amp;&amp; ce &amp;&amp; ce.r &amp;&amp; !ce.d &amp;&amp; e.pos &gt; lastDone) nextPos = e.pos;
+      if (!ce || ce.d || e.pos &lt;= lastDone) continue;
+      ce.r.forEach((row, k) =&gt; {
+        if (row &amp;&amp; nexts[k] &lt; 0) nexts[k] = e.pos;
+      });
     }
+    const nextPos = Math.max(-1, ...nexts);
     const todo = index.events.filter((e) =&gt; {
       if (fetched[e.id]) return false;
       const ce = cache.events[e.id];
       if (!ce || full) return true;
       if (ce.d) return false;
-      return ce.r || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
+      return ce.r.some(Boolean) || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
     });
     if (!todo.length) break;
     await pool(todo, BATCH, async (e) =&gt; {
       fetched[e.id] = true;
       try {
         const pe = parseEvent(await io.json(base + e.id + ".json"));
-        const row = pe.rows.find((r) =&gt; matchRider(r.name, rider)) || null;
+        const rows = riders.map((q) =&gt; {
+          const row = pe.rows.find((r) =&gt; matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
         // Keep the time a result first appeared: the site re-stamps old results
         const was = cache.events[e.id];
         const at = was &amp;&amp; was.d &amp;&amp; was.s ? was.s : pe.serial;
-        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: row &amp;&amp; { name: row.name } };
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
       } catch (err) {
         failed++;
       }
@@ -1149,22 +1225,43 @@ async function syncRider(base, rider, io, now) {
   for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
   if (full &amp;&amp; !failed) cache.fullAt = now;
   await io.save(key, cache);
-  return buildModel(index, cache.events, rider, now);
+
+  const models = riders.map((q, k) =&gt; {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
 }
 
-// Everything the widget needs. Falls back to the last good copy when offline.
-async function loadModel(cfg, io, now) {
-  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
   try {
     const base = await resolveMeet(cfg.meet, io, now);
-    const model = await syncRider(base, cfg.rider, io, now);
-    await io.save(key, model);
-    return model;
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
   } catch (e) {
     const old = await io.load(key);
-    if (validModel(old)) return Object.assign(old, { stale: true });
-    throw e;
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) =&gt; (m.stale = true));
+    return old;
   }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
 }
 
 // All riders at a meet, for the picker
@@ -1186,13 +1283,13 @@ async function listRiders(base, io) {
 }
 
 function parseParam(param, saved) {
-  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", rider: (saved &amp;&amp; saved.rider) || "" };
+  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", riders: ((saved &amp;&amp; saved.riders) || []).slice() };
   const p = clean(param);
   if (!p) return cfg;
   const i = p.lastIndexOf("|");
   if (i &gt;= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
-  const rider = clean(p.slice(i + 1));
-  if (rider) cfg.rider = rider;
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
   return cfg;
 }
 
@@ -1245,6 +1342,15 @@ function words(m) {
   return w;
 }
 
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) =&gt; (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) =&gt; ({ m, i }))
+    .sort((a, b) =&gt; rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) =&gt; x.m);
+}
+
 
 // ---------------------------------------------------------------------------
 // Tasker side: storage in global variables, network, widget layout, setup
@@ -1260,7 +1366,7 @@ function readVar(name) {
 }
 
 // Each kind of record keeps only its latest key, so old meets don't pile up
-const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", meets: "Meets" }[name.split("-")[0]];
+const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
 
 async function load(name) {
   try {
@@ -1816,12 +1922,16 @@ async function resolveMeet(meet, io, now) {
 // Stored files can be damaged or from another version: use them only if they fit
 const isObj = (o) =&gt; !!o &amp;&amp; typeof o === "object" &amp;&amp; !Array.isArray(o);
 
-const validCache = (c) =&gt;
+const validRow = (r) =&gt; r === null || (isObj(r) &amp;&amp; typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =&gt;
   isObj(c) &amp;&amp;
   typeof c.fullAt === "number" &amp;&amp;
   isObj(c.events) &amp;&amp;
-  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; (ce.r === null || (isObj(ce.r) &amp;&amp; typeof ce.r.name === "string")));
+  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; Array.isArray(ce.r) &amp;&amp; ce.r.length === count &amp;&amp; ce.r.every(validRow));
 
+// one rider's summary
 const validModel = (m) =&gt;
   isObj(m) &amp;&amp;
   isObj(m.meet) &amp;&amp;
@@ -1831,18 +1941,29 @@ const validModel = (m) =&gt;
   (m.finished === true || isObj(m.current)) &amp;&amp;
   (m.next === null || (isObj(m.next) &amp;&amp; typeof m.ahead === "number"));
 
+// every followed rider's summary
+const validAll = (t, count) =&gt;
+  isObj(t) &amp;&amp; isObj(t.meet) &amp;&amp; typeof t.updated === "number" &amp;&amp; Array.isArray(t.models) &amp;&amp; t.models.length === count &amp;&amp; t.models.every(validModel);
+
+const splitRiders = (str) =&gt; clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
 function readConfig(raw) {
   const o = isObj(raw) ? raw : {};
   const str = (v) =&gt; (typeof v === "string" ? clean(v) : "");
   const meet = str(o.meet) || "auto";
-  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, rider: str(o.rider) };
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r &amp;&amp; !riders.some((x) =&gt; norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
 }
 
-// cache.events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
-async function syncRider(base, rider, io, now) {
-  const key = "ev-" + hash(base + "|" + norm(rider));
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
   let cache = await io.load(key);
-  if (!validCache(cache)) cache = { fullAt: 0, events: {} };
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
   const index = parseIndex(await io.json(base + "index.json"), base);
   const full = now - cache.fullAt &gt; FULL_SCAN_MS || !Object.keys(cache.events).length;
   const fetched = {};
@@ -1851,32 +1972,40 @@ async function syncRider(base, rider, io, now) {
   // Each new result moves the window along, so repeat until nothing is left
   for (;;) {
     let lastDone = -1;
-    let nextPos = -1;
     for (const e of index.events) {
       const ce = cache.events[e.id];
       if (ce &amp;&amp; ce.d) lastDone = e.pos;
     }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() =&gt; -1);
     for (const e of index.events) {
       const ce = cache.events[e.id];
-      if (nextPos &lt; 0 &amp;&amp; ce &amp;&amp; ce.r &amp;&amp; !ce.d &amp;&amp; e.pos &gt; lastDone) nextPos = e.pos;
+      if (!ce || ce.d || e.pos &lt;= lastDone) continue;
+      ce.r.forEach((row, k) =&gt; {
+        if (row &amp;&amp; nexts[k] &lt; 0) nexts[k] = e.pos;
+      });
     }
+    const nextPos = Math.max(-1, ...nexts);
     const todo = index.events.filter((e) =&gt; {
       if (fetched[e.id]) return false;
       const ce = cache.events[e.id];
       if (!ce || full) return true;
       if (ce.d) return false;
-      return ce.r || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
+      return ce.r.some(Boolean) || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
     });
     if (!todo.length) break;
     await pool(todo, BATCH, async (e) =&gt; {
       fetched[e.id] = true;
       try {
         const pe = parseEvent(await io.json(base + e.id + ".json"));
-        const row = pe.rows.find((r) =&gt; matchRider(r.name, rider)) || null;
+        const rows = riders.map((q) =&gt; {
+          const row = pe.rows.find((r) =&gt; matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
         // Keep the time a result first appeared: the site re-stamps old results
         const was = cache.events[e.id];
         const at = was &amp;&amp; was.d &amp;&amp; was.s ? was.s : pe.serial;
-        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: row &amp;&amp; { name: row.name } };
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
       } catch (err) {
         failed++;
       }
@@ -1890,22 +2019,43 @@ async function syncRider(base, rider, io, now) {
   for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
   if (full &amp;&amp; !failed) cache.fullAt = now;
   await io.save(key, cache);
-  return buildModel(index, cache.events, rider, now);
+
+  const models = riders.map((q, k) =&gt; {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
 }
 
-// Everything the widget needs. Falls back to the last good copy when offline.
-async function loadModel(cfg, io, now) {
-  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
   try {
     const base = await resolveMeet(cfg.meet, io, now);
-    const model = await syncRider(base, cfg.rider, io, now);
-    await io.save(key, model);
-    return model;
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
   } catch (e) {
     const old = await io.load(key);
-    if (validModel(old)) return Object.assign(old, { stale: true });
-    throw e;
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) =&gt; (m.stale = true));
+    return old;
   }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
 }
 
 // All riders at a meet, for the picker
@@ -1927,13 +2077,13 @@ async function listRiders(base, io) {
 }
 
 function parseParam(param, saved) {
-  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", rider: (saved &amp;&amp; saved.rider) || "" };
+  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", riders: ((saved &amp;&amp; saved.riders) || []).slice() };
   const p = clean(param);
   if (!p) return cfg;
   const i = p.lastIndexOf("|");
   if (i &gt;= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
-  const rider = clean(p.slice(i + 1));
-  if (rider) cfg.rider = rider;
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
   return cfg;
 }
 
@@ -1986,6 +2136,15 @@ function words(m) {
   return w;
 }
 
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) =&gt; (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) =&gt; ({ m, i }))
+    .sort((a, b) =&gt; rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) =&gt; x.m);
+}
+
 
 // ---------------------------------------------------------------------------
 // Tasker side: storage in global variables, network, widget layout, setup
@@ -2001,7 +2160,7 @@ function readVar(name) {
 }
 
 // Each kind of record keeps only its latest key, so old meets don't pile up
-const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", meets: "Meets" }[name.split("-")[0]];
+const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
 
 async function load(name) {
   try {
@@ -2557,12 +2716,16 @@ async function resolveMeet(meet, io, now) {
 // Stored files can be damaged or from another version: use them only if they fit
 const isObj = (o) =&gt; !!o &amp;&amp; typeof o === "object" &amp;&amp; !Array.isArray(o);
 
-const validCache = (c) =&gt;
+const validRow = (r) =&gt; r === null || (isObj(r) &amp;&amp; typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =&gt;
   isObj(c) &amp;&amp;
   typeof c.fullAt === "number" &amp;&amp;
   isObj(c.events) &amp;&amp;
-  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; (ce.r === null || (isObj(ce.r) &amp;&amp; typeof ce.r.name === "string")));
+  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; Array.isArray(ce.r) &amp;&amp; ce.r.length === count &amp;&amp; ce.r.every(validRow));
 
+// one rider's summary
 const validModel = (m) =&gt;
   isObj(m) &amp;&amp;
   isObj(m.meet) &amp;&amp;
@@ -2572,18 +2735,29 @@ const validModel = (m) =&gt;
   (m.finished === true || isObj(m.current)) &amp;&amp;
   (m.next === null || (isObj(m.next) &amp;&amp; typeof m.ahead === "number"));
 
+// every followed rider's summary
+const validAll = (t, count) =&gt;
+  isObj(t) &amp;&amp; isObj(t.meet) &amp;&amp; typeof t.updated === "number" &amp;&amp; Array.isArray(t.models) &amp;&amp; t.models.length === count &amp;&amp; t.models.every(validModel);
+
+const splitRiders = (str) =&gt; clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
 function readConfig(raw) {
   const o = isObj(raw) ? raw : {};
   const str = (v) =&gt; (typeof v === "string" ? clean(v) : "");
   const meet = str(o.meet) || "auto";
-  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, rider: str(o.rider) };
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r &amp;&amp; !riders.some((x) =&gt; norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
 }
 
-// cache.events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
-async function syncRider(base, rider, io, now) {
-  const key = "ev-" + hash(base + "|" + norm(rider));
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
   let cache = await io.load(key);
-  if (!validCache(cache)) cache = { fullAt: 0, events: {} };
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
   const index = parseIndex(await io.json(base + "index.json"), base);
   const full = now - cache.fullAt &gt; FULL_SCAN_MS || !Object.keys(cache.events).length;
   const fetched = {};
@@ -2592,32 +2766,40 @@ async function syncRider(base, rider, io, now) {
   // Each new result moves the window along, so repeat until nothing is left
   for (;;) {
     let lastDone = -1;
-    let nextPos = -1;
     for (const e of index.events) {
       const ce = cache.events[e.id];
       if (ce &amp;&amp; ce.d) lastDone = e.pos;
     }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() =&gt; -1);
     for (const e of index.events) {
       const ce = cache.events[e.id];
-      if (nextPos &lt; 0 &amp;&amp; ce &amp;&amp; ce.r &amp;&amp; !ce.d &amp;&amp; e.pos &gt; lastDone) nextPos = e.pos;
+      if (!ce || ce.d || e.pos &lt;= lastDone) continue;
+      ce.r.forEach((row, k) =&gt; {
+        if (row &amp;&amp; nexts[k] &lt; 0) nexts[k] = e.pos;
+      });
     }
+    const nextPos = Math.max(-1, ...nexts);
     const todo = index.events.filter((e) =&gt; {
       if (fetched[e.id]) return false;
       const ce = cache.events[e.id];
       if (!ce || full) return true;
       if (ce.d) return false;
-      return ce.r || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
+      return ce.r.some(Boolean) || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
     });
     if (!todo.length) break;
     await pool(todo, BATCH, async (e) =&gt; {
       fetched[e.id] = true;
       try {
         const pe = parseEvent(await io.json(base + e.id + ".json"));
-        const row = pe.rows.find((r) =&gt; matchRider(r.name, rider)) || null;
+        const rows = riders.map((q) =&gt; {
+          const row = pe.rows.find((r) =&gt; matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
         // Keep the time a result first appeared: the site re-stamps old results
         const was = cache.events[e.id];
         const at = was &amp;&amp; was.d &amp;&amp; was.s ? was.s : pe.serial;
-        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: row &amp;&amp; { name: row.name } };
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
       } catch (err) {
         failed++;
       }
@@ -2631,22 +2813,43 @@ async function syncRider(base, rider, io, now) {
   for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
   if (full &amp;&amp; !failed) cache.fullAt = now;
   await io.save(key, cache);
-  return buildModel(index, cache.events, rider, now);
+
+  const models = riders.map((q, k) =&gt; {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
 }
 
-// Everything the widget needs. Falls back to the last good copy when offline.
-async function loadModel(cfg, io, now) {
-  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
   try {
     const base = await resolveMeet(cfg.meet, io, now);
-    const model = await syncRider(base, cfg.rider, io, now);
-    await io.save(key, model);
-    return model;
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
   } catch (e) {
     const old = await io.load(key);
-    if (validModel(old)) return Object.assign(old, { stale: true });
-    throw e;
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) =&gt; (m.stale = true));
+    return old;
   }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
 }
 
 // All riders at a meet, for the picker
@@ -2668,13 +2871,13 @@ async function listRiders(base, io) {
 }
 
 function parseParam(param, saved) {
-  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", rider: (saved &amp;&amp; saved.rider) || "" };
+  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", riders: ((saved &amp;&amp; saved.riders) || []).slice() };
   const p = clean(param);
   if (!p) return cfg;
   const i = p.lastIndexOf("|");
   if (i &gt;= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
-  const rider = clean(p.slice(i + 1));
-  if (rider) cfg.rider = rider;
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
   return cfg;
 }
 
@@ -2727,6 +2930,15 @@ function words(m) {
   return w;
 }
 
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) =&gt; (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) =&gt; ({ m, i }))
+    .sort((a, b) =&gt; rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) =&gt; x.m);
+}
+
 
 // ---------------------------------------------------------------------------
 // Tasker side: storage in global variables, network, widget layout, setup
@@ -2742,7 +2954,7 @@ function readVar(name) {
 }
 
 // Each kind of record keeps only its latest key, so old meets don't pile up
-const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", meets: "Meets" }[name.split("-")[0]];
+const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
 
 async function load(name) {
   try {
@@ -3296,12 +3508,16 @@ async function resolveMeet(meet, io, now) {
 // Stored files can be damaged or from another version: use them only if they fit
 const isObj = (o) =&gt; !!o &amp;&amp; typeof o === "object" &amp;&amp; !Array.isArray(o);
 
-const validCache = (c) =&gt;
+const validRow = (r) =&gt; r === null || (isObj(r) &amp;&amp; typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =&gt;
   isObj(c) &amp;&amp;
   typeof c.fullAt === "number" &amp;&amp;
   isObj(c.events) &amp;&amp;
-  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; (ce.r === null || (isObj(ce.r) &amp;&amp; typeof ce.r.name === "string")));
+  Object.values(c.events).every((ce) =&gt; isObj(ce) &amp;&amp; Array.isArray(ce.r) &amp;&amp; ce.r.length === count &amp;&amp; ce.r.every(validRow));
 
+// one rider's summary
 const validModel = (m) =&gt;
   isObj(m) &amp;&amp;
   isObj(m.meet) &amp;&amp;
@@ -3311,18 +3527,29 @@ const validModel = (m) =&gt;
   (m.finished === true || isObj(m.current)) &amp;&amp;
   (m.next === null || (isObj(m.next) &amp;&amp; typeof m.ahead === "number"));
 
+// every followed rider's summary
+const validAll = (t, count) =&gt;
+  isObj(t) &amp;&amp; isObj(t.meet) &amp;&amp; typeof t.updated === "number" &amp;&amp; Array.isArray(t.models) &amp;&amp; t.models.length === count &amp;&amp; t.models.every(validModel);
+
+const splitRiders = (str) =&gt; clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
 function readConfig(raw) {
   const o = isObj(raw) ? raw : {};
   const str = (v) =&gt; (typeof v === "string" ? clean(v) : "");
   const meet = str(o.meet) || "auto";
-  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, rider: str(o.rider) };
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r &amp;&amp; !riders.some((x) =&gt; norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
 }
 
-// cache.events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
-async function syncRider(base, rider, io, now) {
-  const key = "ev-" + hash(base + "|" + norm(rider));
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
   let cache = await io.load(key);
-  if (!validCache(cache)) cache = { fullAt: 0, events: {} };
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
   const index = parseIndex(await io.json(base + "index.json"), base);
   const full = now - cache.fullAt &gt; FULL_SCAN_MS || !Object.keys(cache.events).length;
   const fetched = {};
@@ -3331,32 +3558,40 @@ async function syncRider(base, rider, io, now) {
   // Each new result moves the window along, so repeat until nothing is left
   for (;;) {
     let lastDone = -1;
-    let nextPos = -1;
     for (const e of index.events) {
       const ce = cache.events[e.id];
       if (ce &amp;&amp; ce.d) lastDone = e.pos;
     }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() =&gt; -1);
     for (const e of index.events) {
       const ce = cache.events[e.id];
-      if (nextPos &lt; 0 &amp;&amp; ce &amp;&amp; ce.r &amp;&amp; !ce.d &amp;&amp; e.pos &gt; lastDone) nextPos = e.pos;
+      if (!ce || ce.d || e.pos &lt;= lastDone) continue;
+      ce.r.forEach((row, k) =&gt; {
+        if (row &amp;&amp; nexts[k] &lt; 0) nexts[k] = e.pos;
+      });
     }
+    const nextPos = Math.max(-1, ...nexts);
     const todo = index.events.filter((e) =&gt; {
       if (fetched[e.id]) return false;
       const ce = cache.events[e.id];
       if (!ce || full) return true;
       if (ce.d) return false;
-      return ce.r || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
+      return ce.r.some(Boolean) || ce.b || e.pos &lt;= Math.max(nextPos, lastDone + LOOKAHEAD);
     });
     if (!todo.length) break;
     await pool(todo, BATCH, async (e) =&gt; {
       fetched[e.id] = true;
       try {
         const pe = parseEvent(await io.json(base + e.id + ".json"));
-        const row = pe.rows.find((r) =&gt; matchRider(r.name, rider)) || null;
+        const rows = riders.map((q) =&gt; {
+          const row = pe.rows.find((r) =&gt; matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
         // Keep the time a result first appeared: the site re-stamps old results
         const was = cache.events[e.id];
         const at = was &amp;&amp; was.d &amp;&amp; was.s ? was.s : pe.serial;
-        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: row &amp;&amp; { name: row.name } };
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
       } catch (err) {
         failed++;
       }
@@ -3370,22 +3605,43 @@ async function syncRider(base, rider, io, now) {
   for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
   if (full &amp;&amp; !failed) cache.fullAt = now;
   await io.save(key, cache);
-  return buildModel(index, cache.events, rider, now);
+
+  const models = riders.map((q, k) =&gt; {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
 }
 
-// Everything the widget needs. Falls back to the last good copy when offline.
-async function loadModel(cfg, io, now) {
-  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
   try {
     const base = await resolveMeet(cfg.meet, io, now);
-    const model = await syncRider(base, cfg.rider, io, now);
-    await io.save(key, model);
-    return model;
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
   } catch (e) {
     const old = await io.load(key);
-    if (validModel(old)) return Object.assign(old, { stale: true });
-    throw e;
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) =&gt; (m.stale = true));
+    return old;
   }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
 }
 
 // All riders at a meet, for the picker
@@ -3407,13 +3663,13 @@ async function listRiders(base, io) {
 }
 
 function parseParam(param, saved) {
-  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", rider: (saved &amp;&amp; saved.rider) || "" };
+  const cfg = { meet: (saved &amp;&amp; saved.meet) || "auto", riders: ((saved &amp;&amp; saved.riders) || []).slice() };
   const p = clean(param);
   if (!p) return cfg;
   const i = p.lastIndexOf("|");
   if (i &gt;= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
-  const rider = clean(p.slice(i + 1));
-  if (rider) cfg.rider = rider;
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
   return cfg;
 }
 
@@ -3466,6 +3722,15 @@ function words(m) {
   return w;
 }
 
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) =&gt; (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) =&gt; ({ m, i }))
+    .sort((a, b) =&gt; rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) =&gt; x.m);
+}
+
 
 // ---------------------------------------------------------------------------
 // Tasker side: storage in global variables, network, widget layout, setup
@@ -3481,7 +3746,7 @@ function readVar(name) {
 }
 
 // Each kind of record keeps only its latest key, so old meets don't pile up
-const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", meets: "Meets" }[name.split("-")[0]];
+const slot = (name) =&gt; "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
 
 async function load(name) {
   try {

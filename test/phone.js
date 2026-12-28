@@ -5,7 +5,8 @@ const { runScript, texts, ListWidget } = require("../tools/scriptable-stubs");
 
 const FAMILIES = ["small", "medium", "large", "extraLarge", "accessoryRectangular", "accessoryInline", "accessoryCircular"];
 
-function createPhone(site) {
+// script: which widget script the phone runs; its files live in a folder of the same name
+function createPhone(site, script = "RaceDay") {
   const files = new Map();
   const dirs = new Set(["/docs"]);
 
@@ -87,7 +88,7 @@ function createPhone(site) {
 
     const env = {
       Script: {
-        name: () => "RaceDay",
+        name: () => script,
         setWidget: (w) => {
           if (!(w instanceof ListWidget)) throw new TypeError("setWidget needs a ListWidget");
           out.widget = w;
@@ -101,14 +102,14 @@ function createPhone(site) {
       Safari: { open: (u) => out.opened.push(u) },
       App: { close: () => { out.closed = true; } },
     };
-    const realPresent = ListWidget.prototype.presentMedium;
-    ListWidget.prototype.presentMedium = async function () { out.previews.push(texts(this)); };
+    const real = [ListWidget.prototype.presentSmall, ListWidget.prototype.presentMedium];
+    ListWidget.prototype.presentSmall = ListWidget.prototype.presentMedium = async function () { out.previews.push(texts(this)); };
     try {
-      await runScript(env);
+      await runScript(env, script + ".js");
     } catch (e) {
       out.errors.push("crash: " + (e && e.stack ? e.stack.split("\n").slice(0, 3).join(" | ") : e));
     } finally {
-      ListWidget.prototype.presentMedium = realPresent;
+      [ListWidget.prototype.presentSmall, ListWidget.prototype.presentMedium] = real;
     }
     if (queue.length) out.errors.push("unused answers: " + JSON.stringify(queue));
     if (family) {
@@ -141,10 +142,10 @@ function createPhone(site) {
       for (const f of FAMILIES) res[f] = await run({ family: f, param });
       return res;
     },
-    path: (name) => "/docs/RaceDay/" + name + ".json",
+    path: (name) => "/docs/" + script + "/" + name + ".json",
     read: (name) => (files.has(phone.path(name)) ? JSON.parse(files.get(phone.path(name))) : null),
     write: (name, obj) => {
-      dirs.add("/docs/RaceDay");
+      dirs.add("/docs/" + script);
       files.set(phone.path(name), typeof obj === "string" ? obj : JSON.stringify(obj));
     },
     riders: () => (phone.read("config") || {}).riders || [],

@@ -3,8 +3,10 @@
 A home screen widget for one rider at a [6-v.org](https://6-v.org) track carnival: the event on
 now, the rider's next event and how many races away it is, and an estimated time.
 
-Based on [Race Day by @justinkoke](https://github.com/justinkoke/race-day-widget). The results,
-race list and rider code come from there; the Tasker widget is new. Unofficial.
+The Android version of [Race Now](../RaceNow.md), from
+[damian-dixon's fork](https://github.com/damian-dixon/race-day-widget). It shares the iPhone
+script's code for results, race list and riders; the Tasker widget is its own. It follows one
+rider (the iPhone widget can follow several). Unofficial.
 
 ## Install
 

@@ -12,7 +12,7 @@ function readVar(name) {
 }
 
 // Each kind of record keeps only its latest key, so old meets don't pile up
-const slot = (name) => "RN" + { ev: "Events", model: "Model", meets: "Meets" }[name.split("-")[0]];
+const slot = (name) => "RN" + { ev: "Events", model: "Model", all: "All", meets: "Meets" }[name.split("-")[0]];
 
 async function load(name) {
   try {

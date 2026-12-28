@@ -2,21 +2,22 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: yellow; icon-glyph: stopwatch;
 
-// Race Now — three things about one rider at a meet on https://6-v.org:
+// Race Now — three things about each rider you follow at a meet on https://6-v.org:
 //   1. the event the meet is up to now
 //   2. the rider's next event, and how many races away it is
 //   3. the estimated time of that event
+// One rider gets the large three-number layout; several get a row each, soonest first.
 //
 // Based on Race Day by justinkoke: https://github.com/justinkoke/race-day-widget
 // The results parsing, race list, rider search, storage and setup menu are from
 // that script, some of them adapted. The summary model and layouts are new here.
 //
-// Setup: run this script inside Scriptable to choose the race and rider.
+// Setup: run this script inside Scriptable to choose the race and riders.
 // Tap the widget to refresh it.
 // Optional per-widget override (long-press widget > Edit Widget > Parameter):
-//   Rider           e.g.  Ava Stone
-//   race | Rider    e.g.  Shepparton | Ava Stone
-//                         auto | Ava Stone
+//   Rider, Rider, ...          e.g.  Ava Stone, Ben Okoro
+//   race | Rider, Rider, ...   e.g.  Shepparton | Ava Stone
+//                                    auto | Ava Stone, Ben Okoro
 
 const SITE = "https://6-v.org";
 const FULL_SCAN_MS = 30 * 60 * 1000; // re-read every event this often
@@ -311,12 +312,16 @@ async function resolveMeet(meet, io, now) {
 // Stored files can be damaged or from another version: use them only if they fit
 const isObj = (o) => !!o && typeof o === "object" && !Array.isArray(o);
 
-const validCache = (c) =>
+const validRow = (r) => r === null || (isObj(r) && typeof r.name === "string");
+
+// count: how many riders the cache was built for
+const validCache = (c, count) =>
   isObj(c) &&
   typeof c.fullAt === "number" &&
   isObj(c.events) &&
-  Object.values(c.events).every((ce) => isObj(ce) && (ce.r === null || (isObj(ce.r) && typeof ce.r.name === "string")));
+  Object.values(c.events).every((ce) => isObj(ce) && Array.isArray(ce.r) && ce.r.length === count && ce.r.every(validRow));
 
+// one rider's summary
 const validModel = (m) =>
   isObj(m) &&
   isObj(m.meet) &&
@@ -326,18 +331,29 @@ const validModel = (m) =>
   (m.finished === true || isObj(m.current)) &&
   (m.next === null || (isObj(m.next) && typeof m.ahead === "number"));
 
+// every followed rider's summary
+const validAll = (t, count) =>
+  isObj(t) && isObj(t.meet) && typeof t.updated === "number" && Array.isArray(t.models) && t.models.length === count && t.models.every(validModel);
+
+const splitRiders = (str) => clean(str).split(/\s*[,;]\s*/).filter(Boolean);
+
+// "rider" (one name) is what the single-rider release saved
 function readConfig(raw) {
   const o = isObj(raw) ? raw : {};
   const str = (v) => (typeof v === "string" ? clean(v) : "");
   const meet = str(o.meet) || "auto";
-  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, rider: str(o.rider) };
+  const list = Array.isArray(o.riders) ? o.riders : [o.riders, o.rider];
+  const riders = [];
+  for (const r of list.map(str)) if (r && !riders.some((x) => norm(x) === norm(r))) riders.push(r);
+  return { meet, meetTitle: meet === "auto" ? "Auto" : str(o.meetTitle) || meet, riders };
 }
 
-// cache.events: { id: { d: done, b: blank rows, s: serial, r: rider row or null } }
-async function syncRider(base, rider, io, now) {
-  const key = "ev-" + hash(base + "|" + norm(rider));
+// One pass over the meet for every followed rider.
+// cache.events: { id: { d: done, b: blank rows, s: serial, r: [row or null, per rider] } }
+async function syncRiders(base, riders, io, now) {
+  const key = "ev-" + hash(base + "|" + riders.map(norm).join("|"));
   let cache = await io.load(key);
-  if (!validCache(cache)) cache = { fullAt: 0, events: {} };
+  if (!validCache(cache, riders.length)) cache = { fullAt: 0, events: {} };
   const index = parseIndex(await io.json(base + "index.json"), base);
   const full = now - cache.fullAt > FULL_SCAN_MS || !Object.keys(cache.events).length;
   const fetched = {};
@@ -346,32 +362,40 @@ async function syncRider(base, rider, io, now) {
   // Each new result moves the window along, so repeat until nothing is left
   for (;;) {
     let lastDone = -1;
-    let nextPos = -1;
     for (const e of index.events) {
       const ce = cache.events[e.id];
       if (ce && ce.d) lastDone = e.pos;
     }
+    // the furthest "next race" among the riders: the queue is watched up to there
+    const nexts = riders.map(() => -1);
     for (const e of index.events) {
       const ce = cache.events[e.id];
-      if (nextPos < 0 && ce && ce.r && !ce.d && e.pos > lastDone) nextPos = e.pos;
+      if (!ce || ce.d || e.pos <= lastDone) continue;
+      ce.r.forEach((row, k) => {
+        if (row && nexts[k] < 0) nexts[k] = e.pos;
+      });
     }
+    const nextPos = Math.max(-1, ...nexts);
     const todo = index.events.filter((e) => {
       if (fetched[e.id]) return false;
       const ce = cache.events[e.id];
       if (!ce || full) return true;
       if (ce.d) return false;
-      return ce.r || ce.b || e.pos <= Math.max(nextPos, lastDone + LOOKAHEAD);
+      return ce.r.some(Boolean) || ce.b || e.pos <= Math.max(nextPos, lastDone + LOOKAHEAD);
     });
     if (!todo.length) break;
     await pool(todo, BATCH, async (e) => {
       fetched[e.id] = true;
       try {
         const pe = parseEvent(await io.json(base + e.id + ".json"));
-        const row = pe.rows.find((r) => matchRider(r.name, rider)) || null;
+        const rows = riders.map((q) => {
+          const row = pe.rows.find((r) => matchRider(r.name, q));
+          return row ? { name: row.name } : null;
+        });
         // Keep the time a result first appeared: the site re-stamps old results
         const was = cache.events[e.id];
         const at = was && was.d && was.s ? was.s : pe.serial;
-        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: row && { name: row.name } };
+        cache.events[e.id] = { d: pe.done, b: pe.blank, s: at, r: rows };
       } catch (err) {
         failed++;
       }
@@ -385,22 +409,43 @@ async function syncRider(base, rider, io, now) {
   for (const id of Object.keys(cache.events)) if (!ids[id]) delete cache.events[id];
   if (full && !failed) cache.fullAt = now;
   await io.save(key, cache);
-  return buildModel(index, cache.events, rider, now);
+
+  const models = riders.map((q, k) => {
+    const view = {};
+    for (const id of Object.keys(cache.events)) {
+      const ce = cache.events[id];
+      view[id] = { d: ce.d, b: ce.b, s: ce.s, r: ce.r[k] };
+    }
+    return buildModel(index, view, q, now);
+  });
+  return { meet: { short: index.short, base: index.base, dateMs: index.dateMs }, updated: now, models };
 }
 
-// Everything the widget needs. Falls back to the last good copy when offline.
-async function loadModel(cfg, io, now) {
-  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+// Every followed rider: { meet, updated, models: [one summary per rider, in the order given] }.
+// Falls back to the last good copy when offline.
+async function loadAll(cfg, io, now) {
+  const key = "all-" + hash(norm(cfg.meet || "auto") + "|" + cfg.riders.map(norm).join("|"));
   try {
     const base = await resolveMeet(cfg.meet, io, now);
-    const model = await syncRider(base, cfg.rider, io, now);
-    await io.save(key, model);
-    return model;
+    const all = await syncRiders(base, cfg.riders, io, now);
+    await io.save(key, all);
+    return all;
   } catch (e) {
     const old = await io.load(key);
-    if (validModel(old)) return Object.assign(old, { stale: true });
-    throw e;
+    if (!validAll(old, cfg.riders.length)) throw e;
+    old.stale = true;
+    old.models.forEach((m) => (m.stale = true));
+    return old;
   }
+}
+
+// One rider's summary (the Android version follows one rider and reads this stored copy)
+async function loadModel(cfg, io, now) {
+  const key = "model-" + hash(norm(cfg.meet || "auto") + "|" + norm(cfg.rider));
+  const all = await loadAll({ meet: cfg.meet, riders: [cfg.rider] }, io, now);
+  const model = all.models[0];
+  if (!model.stale) await io.save(key, model);
+  return model;
 }
 
 // All riders at a meet, for the picker
@@ -422,13 +467,13 @@ async function listRiders(base, io) {
 }
 
 function parseParam(param, saved) {
-  const cfg = { meet: (saved && saved.meet) || "auto", rider: (saved && saved.rider) || "" };
+  const cfg = { meet: (saved && saved.meet) || "auto", riders: ((saved && saved.riders) || []).slice() };
   const p = clean(param);
   if (!p) return cfg;
   const i = p.lastIndexOf("|");
   if (i >= 0) cfg.meet = clean(p.slice(0, i)) || "auto";
-  const rider = clean(p.slice(i + 1));
-  if (rider) cfg.rider = rider;
+  const riders = splitRiders(p.slice(i + 1));
+  if (riders.length) cfg.riders = riders;
   return cfg;
 }
 
@@ -481,7 +526,19 @@ function words(m) {
   return w;
 }
 
-const core = { parseIndex, parseEvent, pace, buildModel, syncRider, loadModel, resolveMeet, listRiders, parseParam, readConfig, words, clock };
+// Soonest race first; riders with nothing left, then riders not in the start lists, last
+function soonest(models) {
+  const rank = (m) => (!m.rider ? 2 : m.next ? 0 : 1);
+  return models
+    .map((m, i) => ({ m, i }))
+    .sort((a, b) => rank(a.m) - rank(b.m) || (a.m.ahead || 0) - (b.m.ahead || 0) || a.i - b.i)
+    .map((x) => x.m);
+}
+
+const core = {
+  parseIndex, parseEvent, pace, buildModel, syncRiders, loadAll, loadModel, resolveMeet, listRiders, parseParam,
+  readConfig, words, clock, soonest,
+};
 
 // ---------------------------------------------------------------------------
 // Widget drawing (Scriptable)
@@ -506,7 +563,8 @@ function label(stack, str, font, color, scale) {
 
 let widgetParam = ""; // so a tap refreshes this widget's rider
 
-const runUrl = (extra) => "scriptable:///run/" + encodeURIComponent(Script.name()) + (extra || "");
+const runUrl = (extra) =>
+  "scriptable:///run/" + encodeURIComponent(typeof Script !== "undefined" ? Script.name() : "RaceNow") + (extra || "");
 
 function baseWidget() {
   const w = new ListWidget();
@@ -665,23 +723,175 @@ function lockWidget(m, family) {
   return w;
 }
 
-function buildWidget(m, family) {
+// ----- several riders: the meet's "on now" once, then a row per rider -----
+
+const firstName = (m) => (m.rider || m.query).split(" ")[0];
+
+// A long event name cut to fit beside other text, keeping the category at the front:
+// "M13 A Grade Reverse Win and Out" -> "M13 A Reverse Win and Out"
+function fitName(name, max) {
+  let n = name.replace(/^(M|W)(?:en|omen) Under (\d+)/i, (_, g, age) => g.toUpperCase() + age);
+  if (n.length > max) n = n.replace(/ Grade\b/i, "");
+  return n.length > max ? n.slice(0, max - 1).trimEnd() + "…" : n;
+}
+
+// the time column for a row, and the note that qualifies it
+function when(t) {
+  if (t.time === "–") return { time: "", note: t.timeNote };
+  return { time: t.time, note: t.timeNote };
+}
+
+function nowHeader(w, m, c, more) {
+  const t = words(m);
+  const head = w.addStack();
+  head.centerAlignContent();
+  head.spacing = 6;
+  label(head, t.nowLabel, Font.boldSystemFont(11), c.dim);
+  label(head, t.now, Font.heavySystemFont(20), c.text);
+  if (t.nowName) label(head, fitName(t.nowName, 26), Font.semiboldSystemFont(12), c.text, 0.7);
+  head.addSpacer();
+  label(head, asOf(m).replace("Updated ", "") + (more ? " · +" + more : ""), Font.systemFont(10), m.stale ? c.accent : c.dim);
+}
+
+// name | next event number | how far away | estimated time.
+// roomy: the event name and any note go on a second line; otherwise the note joins the first.
+function riderRow(w, m, c, roomy) {
+  const NAME = 106;
+  const top = w.addStack();
+  top.centerAlignContent();
+  const name = top.addStack();
+  name.size = new Size(NAME, 0);
+  label(name, m.rider || m.query, Font.boldSystemFont(13), c.text, 0.6);
+  name.addSpacer();
+  top.addSpacer(6);
   if (!m.rider) {
-    return messageWidget("Race Now", 'No rider matching "' + m.query + '" at ' + m.meet.short + " yet. Tap to choose a rider.");
+    label(top, "not in start lists", Font.semiboldSystemFont(12), c.dim);
+    top.addSpacer();
+    return;
   }
+  const t = words(m);
+  const x = when(t);
+  const no = top.addStack();
+  no.size = new Size(38, 0);
+  label(no, t.next, Font.heavySystemFont(20), m.next ? c.accent : c.dim, 0.5);
+  no.addSpacer();
+  const away = roomy || !x.note ? t.away : t.away + " · " + x.note;
+  label(top, away, Font.boldSystemFont(12), m.next ? c.accent : c.dim, 0.6);
+  top.addSpacer();
+  if (x.time) bigValue(top, x.time, 16, c.text);
+  if (!roomy) return;
+
+  const sub = w.addStack();
+  sub.centerAlignContent();
+  sub.addSpacer(NAME + 6);
+  label(sub, t.detail, Font.systemFont(10), c.dim, 0.7);
+  sub.addSpacer();
+  if (x.note) label(sub, x.note, Font.semiboldSystemFont(10), c.text);
+}
+
+function rowsWidget(all, large) {
+  const c = C();
+  const w = baseWidget();
+  w.setPadding(11, 14, 10, 14);
+  const models = soonest(all.models);
+  const shown = models.slice(0, large ? 8 : 3);
+  const roomy = large || shown.length < 3; // a medium widget fits two two-line rows, or three single
+  nowHeader(w, models[0], c, models.length - shown.length);
+  for (const m of shown) {
+    w.addSpacer(roomy ? 4 : 3);
+    const rule = w.addStack();
+    rule.size = new Size(0, 1);
+    rule.backgroundColor = c.line;
+    rule.addSpacer();
+    w.addSpacer(roomy ? 4 : 3);
+    riderRow(w, m, c, roomy);
+  }
+  w.addSpacer();
+  return w;
+}
+
+function smallRowsWidget(all) {
+  const c = C();
+  const w = baseWidget();
+  w.setPadding(12, 13, 10, 12);
+  const models = soonest(all.models);
+  const t = words(models[0]);
+  const head = w.addStack();
+  head.centerAlignContent();
+  head.spacing = 5;
+  label(head, t.nowLabel, Font.boldSystemFont(10), c.dim);
+  label(head, t.now, Font.heavySystemFont(20), c.text);
+  head.addSpacer();
+  label(head, (models[0].stale ? "offline " : "") + clock(all.updated), Font.systemFont(9), models[0].stale ? c.accent : c.dim);
+  if (t.nowName) label(w, fitName(t.nowName, 26), Font.semiboldSystemFont(10), c.text);
+  for (const m of models.slice(0, 3)) {
+    w.addSpacer(3);
+    const row = w.addStack();
+    row.centerAlignContent();
+    label(row, firstName(m), Font.boldSystemFont(12), c.text);
+    row.addSpacer();
+    if (!m.rider) {
+      label(row, "not listed", Font.semiboldSystemFont(10), c.dim);
+      continue;
+    }
+    const r = words(m);
+    label(row, r.next, Font.heavySystemFont(15), m.next ? c.accent : c.dim);
+    const x = when(r);
+    label(w, [r.away, x.time || x.note].filter(Boolean).join(" · "), Font.semiboldSystemFont(10), m.next ? c.accent : c.dim);
+  }
+  w.addSpacer();
+  return w;
+}
+
+function lockRowsWidget(all, family) {
+  const models = soonest(all.models);
+  // the inline and circular sizes have room for one rider: the one racing soonest
+  if (family !== "accessoryRectangular") return lockWidget(models[0], family);
+  const w = new ListWidget();
+  const add = (s, f) => {
+    const x = w.addText(s);
+    x.font = f;
+    x.lineLimit = 1;
+    x.minimumScaleFactor = 0.5;
+  };
+  const t = words(models[0]);
+  const state = { "ON NOW": "Now", "PAUSED AT": "Paused", "ON BREAK": "Break, then", "FIRST UP": "First", MEET: "Meet" }[t.nowLabel];
+  add([state, t.now, t.nowName].filter(Boolean).join(" "), Font.semiboldSystemFont(13));
+  for (const m of models.slice(0, 2)) {
+    if (!m.rider) {
+      add(firstName(m) + ": not listed", Font.boldSystemFont(13));
+      continue;
+    }
+    const r = words(m);
+    const x = when(r);
+    add(firstName(m) + ": " + (m.next ? r.next + " " + r.away : r.away) + (x.time ? " · " + x.time : ""), Font.boldSystemFont(13));
+  }
+  return w;
+}
+
+// Accepts every rider's summary ({ models }) or a single rider's
+function buildWidget(given, family) {
+  const all = Array.isArray(given.models) ? given : { meet: given.meet, updated: given.updated, models: [given] };
+  if (!all.models.length) return messageWidget("Race Now", "Tap to choose a race and riders.");
+  if (!all.models.some((m) => m.rider)) {
+    const who = all.models.map((m) => '"' + m.query + '"').join(", ");
+    return messageWidget("Race Now", "No rider matching " + who + " at " + all.meet.short + " yet. Tap to choose riders.");
+  }
+  const m = all.models[0];
+  const many = all.models.length > 1;
   let w;
-  if (family && family.startsWith("accessory")) w = lockWidget(m, family);
-  else if (family === "small") w = smallWidget(m);
-  else if (family === "large" || family === "extraLarge") w = largeWidget(m);
-  else w = mediumWidget(m);
+  if (family && family.startsWith("accessory")) w = many ? lockRowsWidget(all, family) : lockWidget(m, family);
+  else if (family === "small") w = many ? smallRowsWidget(all) : smallWidget(m);
+  else if (family === "large" || family === "extraLarge") w = many ? rowsWidget(all, true) : largeWidget(m);
+  else w = many ? rowsWidget(all, false) : mediumWidget(m);
   w.url = runUrl("?refresh=1&p=" + encodeURIComponent(widgetParam));
   return w;
 }
 
 // Minutes until the widget should ask for new data
-function refreshMinutes(m) {
-  if (m.running && (m.next || m.undrawn)) return 5;
-  return m.next || m.undrawn ? 15 : 60;
+function refreshMinutes(all) {
+  const one = (m) => (m.running && (m.next || m.undrawn) ? 5 : m.next || m.undrawn ? 15 : 60);
+  return Math.min(60, ...all.models.map(one));
 }
 
 // ---------------------------------------------------------------------------
@@ -728,7 +938,7 @@ async function chooseRace(io, saved) {
   await io.save("config", saved);
 }
 
-async function chooseRider(io, saved) {
+async function addRider(io, saved) {
   const ask = new Alert();
   ask.title = "Find rider";
   ask.message = "Type part of the name, or leave blank to list everyone.";
@@ -764,8 +974,20 @@ async function chooseRider(io, saved) {
     if (!picked) return;
     name = picked.name;
   }
-  if (!name) return;
-  saved.rider = name;
+  if (!name || saved.riders.some((r) => norm(r) === norm(name))) return;
+  saved.riders.push(name);
+  await io.save("config", saved);
+}
+
+async function removeRider(io, saved) {
+  if (!saved.riders.length) return;
+  const a = new Alert();
+  a.title = "Remove rider";
+  saved.riders.forEach((r) => a.addDestructiveAction(r));
+  a.addCancelAction("Cancel");
+  const i = await a.presentSheet();
+  if (i < 0 || i >= saved.riders.length) return;
+  saved.riders.splice(i, 1);
   await io.save("config", saved);
 }
 
@@ -773,8 +995,9 @@ async function menu(io, saved) {
   for (;;) {
     const a = new Alert();
     a.title = "Race Now";
-    a.message = "Race: " + (saved.meetTitle || "Auto") + "\nRider: " + (saved.rider || "none yet");
-    a.addAction("Choose rider");
+    a.message = "Race: " + (saved.meetTitle || "Auto") + "\nRiders: " + (saved.riders.join(", ") || "none yet");
+    a.addAction("Add rider");
+    a.addAction("Remove rider");
     a.addAction("Choose race");
     a.addAction("Preview small widget");
     a.addAction("Preview medium widget");
@@ -783,14 +1006,15 @@ async function menu(io, saved) {
     const i = await a.presentSheet();
     if (i < 0) return;
     try {
-      if (i === 0) await chooseRider(io, saved);
-      else if (i === 1) await chooseRace(io, saved);
-      else if (i === 4) Safari.open(await resolveMeet(saved.meet, io, Date.now()));
-      else if (!saved.rider) await chooseRider(io, saved);
+      if (i === 0) await addRider(io, saved);
+      else if (i === 1) await removeRider(io, saved);
+      else if (i === 2) await chooseRace(io, saved);
+      else if (i === 5) Safari.open(await resolveMeet(saved.meet, io, Date.now()));
+      else if (!saved.riders.length) await addRider(io, saved);
       else {
-        const model = await loadModel(parseParam("", saved), io, Date.now());
-        if (i === 2) await buildWidget(model, "small").presentSmall();
-        else await buildWidget(model, "medium").presentMedium();
+        const all = await loadAll(parseParam("", saved), io, Date.now());
+        if (i === 3) await buildWidget(all, "small").presentSmall();
+        else await buildWidget(all, "medium").presentMedium();
       }
     } catch (e) {
       const err = new Alert();
@@ -810,10 +1034,10 @@ async function main() {
   const cfg = parseParam(widgetParam, saved);
 
   if (!config.runsInWidget && !config.runsInAccessoryWidget) {
-    if (query.refresh && cfg.rider) {
+    if (query.refresh && cfg.riders.length) {
       // widget tapped: update the stored data, then get out of the way
       try {
-        await loadModel(cfg, io, Date.now());
+        await loadAll(cfg, io, Date.now());
       } catch (e) {}
       if (typeof App !== "undefined" && App.close) App.close();
     } else {
@@ -825,13 +1049,13 @@ async function main() {
 
   let widget;
   let minutes = 60;
-  if (!cfg.rider) {
-    widget = messageWidget("Race Now", "Tap to choose a race and rider.");
+  if (!cfg.riders.length) {
+    widget = messageWidget("Race Now", "Tap to choose a race and riders.");
   } else {
     try {
-      const model = await loadModel(cfg, io, Date.now());
-      widget = buildWidget(model, config.widgetFamily);
-      minutes = refreshMinutes(model);
+      const all = await loadAll(cfg, io, Date.now());
+      widget = buildWidget(all, config.widgetFamily);
+      minutes = refreshMinutes(all);
     } catch (e) {
       widget = messageWidget("Race Now", "Could not load results: " + String(e.message || e));
       minutes = 5;

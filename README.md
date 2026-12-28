@@ -1,8 +1,8 @@
 # Race Day widget
 
-> This is a fork of [justinkoke/race-day-widget](https://github.com/justinkoke/race-day-widget).
-> It adds [**Race Now**](RaceNow.md), a simpler widget for one rider, and
-> an [**Android version**](android/README.md) of it for Tasker. Race Day itself is unchanged.
+> Also here: [**Race Now**](RaceNow.md), a simpler widget showing the race on now and when each
+> rider's next race is, and an [**Android version**](android/README.md) of it for Tasker
+> (one rider). Both came from [damian-dixon's fork](https://github.com/damian-dixon/race-day-widget).
 
 An iPhone home-screen widget that follows one or more riders at a track carnival published on
 [6-v.org](https://6-v.org): latest result, the rider's program for the day, and when
@@ -68,7 +68,11 @@ pretend phone against a made-up results site. The tests cover every way the foll
 change — adding, removing, changing race, widget parameters, results arriving, riders withdrawn,
 no signal, files left by older releases — and redraw every widget size after each change.
 
-`tools/preview.js` runs the script under Node with stand-ins for Scriptable's drawing API and
+`tools/preview.js` runs either script under Node with stand-ins for Scriptable's drawing API and
 writes an approximate HTML preview:
 
     node tools/preview.js "Ava Stone, Ben Okoro" Shepparton --out preview.html
+    node tools/preview.js "Ava Stone, Ben Okoro" --script RaceNow --demo 2 --out preview.html
+
+`--demo N` uses the made-up meet from the tests with its first N races run, so previews need
+no network and show no real riders.

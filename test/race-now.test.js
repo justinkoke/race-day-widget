@@ -1,27 +1,13 @@
 // RaceNow.js against the made-up results site
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const { createSite } = require("./site");
-const { drawing, texts, Stack } = require("../tools/scriptable-stubs");
+const { texts, runScript } = require("../tools/scriptable-stubs");
 
-// a real Scriptable method the shared stand-ins don't have
-const addText = Stack.prototype.addText;
-Stack.prototype.addText = function (str) {
-  return Object.assign(addText.call(this, str), { centerAlignText() {} });
-};
-
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const SOURCE = fs.readFileSync(path.join(__dirname, "..", "RaceNow.js"), "utf8");
 const FAMILIES = ["small", "medium", "large", "accessoryRectangular", "accessoryInline", "accessoryCircular"];
 
 async function setup() {
-  const mod = { exports: {} };
-  // only the name is needed: the script runs its menu when Script is a global
-  const env = { ...drawing, module: mod };
-  const source = SOURCE.replace("Script.name()", '"RaceNow"');
-  await new AsyncFunction(...Object.keys(env), source)(...Object.values(env));
+  const { core, buildWidget } = await runScript({}, "RaceNow.js");
   const site = createSite();
   const files = {};
   const io = {
@@ -30,7 +16,6 @@ async function setup() {
     load: async (name) => (name in files ? JSON.parse(files[name]) : null),
     save: async (name, obj) => { files[name] = JSON.stringify(obj); },
   };
-  const { core, buildWidget } = mod.exports;
   const look = async (rider = "Ava Stone") => {
     const m = await core.loadModel({ meet: "Alpha", rider }, io, Date.now());
     for (const f of FAMILIES) {
@@ -85,14 +70,14 @@ test("damaged stored files are rebuilt", async () => {
   const { core, site, files, look } = await setup();
   await look();
   for (const bad of ["[]", "{}", '"x"', '{"fullAt":1,"events":{"event_w11ra":{"r":[null]}}}']) {
-    for (const k of Object.keys(files)) if (/^(ev|model)-/.test(k)) files[k] = bad;
+    for (const k of Object.keys(files)) if (/^(ev|model|all)-/.test(k)) files[k] = bad;
     assert.equal((await look()).w.next, "1");
   }
-  for (const k of Object.keys(files)) if (k.startsWith("model-")) files[k] = "{}";
+  for (const k of Object.keys(files)) if (/^(model|all)-/.test(k)) files[k] = "{}";
   site.down = true;
   await assert.rejects(look());
-  assert.deepEqual(core.readConfig([1]), { meet: "auto", meetTitle: "Auto", rider: "" });
-  assert.equal(core.readConfig({ rider: 5 }).rider, "");
+  assert.deepEqual(core.readConfig([1]), { meet: "auto", meetTitle: "Auto", riders: [] });
+  assert.deepEqual(core.readConfig({ rider: 5 }).riders, []);
 });
 
 test("times use the 12-hour clock", async () => {
